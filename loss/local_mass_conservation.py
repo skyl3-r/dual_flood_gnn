@@ -75,6 +75,37 @@ class LocalMassConservationLoss(Module):
 
         return local_loss
 
+    def signed_node_residuals(self, batch_node_pred: Tensor, batch_node_input: Tensor,
+                              batch_edge_input: Tensor, rainfall: Tensor,
+                              databatch) -> Tensor:
+        """Return signed local conservation residuals before masking/reduction.
+
+        Boundary-node residuals are set to zero, matching the existing local
+        loss mask. Retaining signs here is essential: internal exchange between
+        children cancels when residuals are summed into a parent region.
+        """
+        n = int(databatch.num_nodes)
+        curr = batch_node_input
+        nxt = batch_node_pred
+        if self.is_normalized:
+            curr = self.normalizer.denormalize('water_volume', curr)
+            nxt = self.normalizer.denormalize('water_volume', nxt)
+        curr = torch.relu(curr.reshape(n, -1)[:, 0])
+        nxt = torch.relu(nxt.reshape(n, -1)[:, 0])
+
+        flow = batch_edge_input
+        if self.is_normalized:
+            flow = self.normalizer.denormalize('face_flow', flow)
+        flow = flow.reshape(-1)
+        row, col = databatch.edge_index
+        row, col = torch.cat([row, col]), torch.cat([col, row])
+        directed_flow = torch.relu(torch.cat([flow, -flow]))
+        inflow = scatter(directed_flow, col, dim=0, dim_size=n, reduce='sum')
+        outflow = scatter(directed_flow, row, dim=0, dim_size=n, reduce='sum')
+        rain = rainfall.reshape(n, -1)[:, 0]
+        residual = (nxt - curr) - inflow * self.delta_t + outflow * self.delta_t - rain
+        return residual.masked_fill(databatch.boundary_nodes_mask.bool(), 0.0)
+
     def get_batch_inflow_outflow(self,
                                  edge_index: Tensor,
                                  face_flow: Tensor,

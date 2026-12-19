@@ -92,6 +92,10 @@ def get_trainer_config(model_name: str, config: dict, logger: Logger = None) -> 
         if use_local_mass_loss:
             log(f'Using local mass conservation loss with scale {local_mass_loss_scale} with importance weight {local_mass_loss_weight}')
 
+        coarse_local_weights = loss_func_parameters.get('coarse_local_mass_loss_weights', [])
+        if any(float(weight) > 0 for weight in coarse_local_weights):
+            log(f'Using coarse regional local mass losses with per-level weights {coarse_local_weights}')
+
         trainer_params.update({
             'use_global_loss': use_global_mass_loss,
             'global_mass_loss_scale': global_mass_loss_scale,
@@ -99,6 +103,7 @@ def get_trainer_config(model_name: str, config: dict, logger: Logger = None) -> 
             'use_local_loss': use_local_mass_loss,
             'local_mass_loss_scale': local_mass_loss_scale,
             'local_mass_loss_weight': local_mass_loss_weight,
+            'coarse_local_mass_loss_weights': coarse_local_weights,
         })
 
     # Autoregressive training parameters

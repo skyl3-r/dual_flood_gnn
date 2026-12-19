@@ -41,7 +41,8 @@ def load_dataset(config: Dict, args: Namespace, logger: Logger) -> Tuple[FloodEv
         'outflow_boundary_nodes': dataset_parameters['outflow_boundary_nodes'],
         'hierarchy_ratios': dataset_parameters.get('hierarchy_ratios'),
         'with_global_mass_loss': loss_func_parameters['use_global_mass_loss'],
-        'with_local_mass_loss': loss_func_parameters['use_local_mass_loss'],
+        'with_local_mass_loss': (loss_func_parameters['use_local_mass_loss'] or
+                                 any(float(w) > 0 for w in loss_func_parameters.get('coarse_local_mass_loss_weights', []))),
         'debug': args.debug,
         'logger': logger,
         'force_reload': True,

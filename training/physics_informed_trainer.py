@@ -1,4 +1,5 @@
 import torch
+from torch_geometric.utils import scatter
 
 from loss import GlobalMassConservationLoss, LocalMassConservationLoss
 from data import FloodEventDataset
@@ -16,10 +17,26 @@ class PhysicsInformedTrainer(BaseTrainer):
                  use_local_loss: bool = False,
                  local_mass_loss_scale: float = 1.0,
                  local_mass_loss_weight: float = 1.0,
+                 coarse_local_mass_loss_weights=None,
                  *args,
                  **kwargs):
         super().__init__(*args, **kwargs)
         ds: FloodEventDataset = self.dataloader.dataset
+        weights = [] if coarse_local_mass_loss_weights is None else [float(w) for w in coarse_local_mass_loss_weights]
+        if any(w < 0 for w in weights):
+            raise ValueError('coarse_local_mass_loss_weights must be non-negative')
+        self.coarse_local_mass_loss_weights = weights
+        self.use_coarse_local_loss = any(w > 0 for w in weights)
+        if self.use_coarse_local_loss and not getattr(self.model, 'requires_hierarchy', False):
+            raise ValueError('Coarse local mass loss requires a hierarchical model.')
+        if self.use_coarse_local_loss and len(weights) != self.model.num_hierarchy_levels:
+            raise ValueError(
+                'coarse_local_mass_loss_weights must contain one weight per hierarchy level '
+                f'(expected {self.model.num_hierarchy_levels}, got {len(weights)}).'
+            )
+        # Coarse residual pooling is built from fine residuals, so enabling it
+        # also requires the fine local conservation term and its rainfall data.
+        use_local_loss = use_local_loss or self.use_coarse_local_loss
         self.use_physics_loss = use_global_loss or use_local_loss
         self.use_global_loss = use_global_loss
         self.use_local_loss = use_local_loss
@@ -94,6 +111,27 @@ class PhysicsInformedTrainer(BaseTrainer):
                              current_timestep: Optional[int] = None) -> Tensor:
         rainfall = physics_utils.get_rainfall(batch, current_timestep)
         local_physics_loss = self.local_loss_func(pred, prev_node_pred, prev_edge_pred, rainfall, batch)
+        self.latest_coarse_local_loss = local_physics_loss.new_zeros(())
+        if self.use_coarse_local_loss:
+            residual = self.local_loss_func.signed_node_residuals(
+                pred, prev_node_pred, prev_edge_pred, rainfall, batch
+            )
+            per_level = []
+            for level, configured_weight in enumerate(self.coarse_local_mass_loss_weights):
+                cluster = getattr(batch, f'hierarchy_{level}_cluster').long()
+                parent_count = int(getattr(batch, f'hierarchy_{level}_num_nodes').item())
+                residual = scatter(residual, cluster, dim=0, dim_size=parent_count, reduce='sum')
+                parent_boundary = getattr(batch, f'hierarchy_{level}_parent_boundary_mask', None)
+                if parent_boundary is not None:
+                    residual = residual.masked_fill(parent_boundary.bool(), 0.0)
+                if configured_weight > 0:
+                    per_level.append((configured_weight, residual.abs().sum()))
+            if per_level:
+                weight_sum = sum(weight for weight, _ in per_level)
+                self.latest_coarse_local_loss = sum(
+                    (weight / weight_sum) * value for weight, value in per_level
+                )
+                local_physics_loss = local_physics_loss + self.latest_coarse_local_loss
         local_physics_loss = self._scale_local_mass_loss(epoch, basis_loss, local_physics_loss)
         return local_physics_loss
 
