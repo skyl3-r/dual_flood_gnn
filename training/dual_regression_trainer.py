@@ -30,6 +30,10 @@ class DualRegressionTrainer(NodeRegressionTrainer, EdgeRegressionTrainer):
             running_edge_pred_loss = 0.0
             running_global_mass_loss = 0.0
             running_local_mass_loss = 0.0
+            running_coarse_local_losses = {
+                level: 0.0 for level, weight in enumerate(self.coarse_local_mass_loss_weights)
+                if weight > 0
+            }
 
             for batch in self.dataloader:
                 self.optimizer.zero_grad()
@@ -60,6 +64,8 @@ class DualRegressionTrainer(NodeRegressionTrainer, EdgeRegressionTrainer):
                                                                      curr_face_flow, pred_loss, batch)
                     running_global_mass_loss += global_loss.item()
                     running_local_mass_loss += local_loss.item()
+                    for level, coarse_loss in self.latest_coarse_local_losses.items():
+                        running_coarse_local_losses[level] += coarse_loss.item()
                     loss = loss + global_loss + local_loss
 
                 loss.backward()
@@ -82,6 +88,14 @@ class DualRegressionTrainer(NodeRegressionTrainer, EdgeRegressionTrainer):
 
             if self.use_physics_loss:
                 self._log_epoch_physics_loss(global_mass_epoch_loss, local_mass_epoch_loss)
+            for level, total_coarse_loss in running_coarse_local_losses.items():
+                mean_coarse_loss = total_coarse_loss / len(self.dataloader)
+                self.training_stats.log(
+                    f'\tCoarse Regional Residual Loss (level {level}): {mean_coarse_loss:.4e}'
+                )
+                self.training_stats.add_loss_component(
+                    f'coarse_local_residual_loss_level_{level}', mean_coarse_loss
+                )
 
             self._update_loss_scaler_for_epoch(epoch)
 

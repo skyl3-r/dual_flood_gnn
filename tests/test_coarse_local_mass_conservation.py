@@ -9,6 +9,7 @@ from torch_geometric.utils import scatter
 
 from loss.local_mass_conservation import LocalMassConservationLoss
 from training.physics_informed_trainer import PhysicsInformedTrainer
+from utils.validation_stats import ValidationStats
 
 
 def make_batch(edge_index, num_nodes, rainfall=None, boundary=None, clusters=None):
@@ -23,6 +24,7 @@ def make_batch(edge_index, num_nodes, rainfall=None, boundary=None, clusters=Non
         num_nodes=num_nodes,
     )
     if clusters is not None:
+        data.hierarchy_num_levels = torch.tensor(len(clusters), dtype=torch.long)
         for level, cluster in enumerate(clusters):
             data[f"hierarchy_{level}_cluster"] = cluster
             data[f"hierarchy_{level}_num_nodes"] = torch.tensor(
@@ -145,6 +147,33 @@ class CoarseLocalMassConservationTests(unittest.TestCase):
         # Node 0 loses 3*2 flow units and receives 4 rainfall units;
         # node 1 receives that flow and loses 5 rainfall units.
         torch.testing.assert_close(residual, torch.tensor([2.0, -11.0]))
+
+    def test_validation_stats_records_coarse_residual_per_level(self):
+        edge_index = torch.tensor([[0, 1], [1, 2]], dtype=torch.long)
+        batch = make_batch(
+            edge_index, 3, clusters=[torch.tensor([0, 0, 1])]
+        )
+        batch.global_mass_info = {
+            "total_rainfall": torch.tensor([0.0]),
+            "inflow_edges_mask": torch.zeros(2, dtype=torch.bool),
+            "outflow_edges_mask": torch.zeros(2, dtype=torch.bool),
+        }
+        stats = ValidationStats(normalizer=object(), is_normalized=False, delta_t=1)
+        stats.update_physics_informed_stats_for_timestep(
+            torch.zeros((3, 1)), torch.zeros((3, 1)),
+            torch.tensor([[2.0], [1.0]]), batch,
+        )
+        self.assertEqual(stats.coarse_local_mass_loss_lists[0], [2.0])
+
+    def test_model_forward_time_is_separate_from_full_evaluation_time(self):
+        stats = ValidationStats()
+        stats.add_model_forward_time(0.002)
+        stats.add_model_forward_time(0.004)
+        stats.val_start_time = 100.0
+        stats.val_end_time = 106.0
+        stats.pred_list.append(torch.zeros(1))
+        self.assertAlmostEqual(stats.get_inference_time(), 0.003)
+        self.assertAlmostEqual(stats.get_evaluation_time_per_timestep(), 6.0)
 
 
 if __name__ == "__main__":

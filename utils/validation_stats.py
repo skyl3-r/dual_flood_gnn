@@ -1,10 +1,12 @@
 import numpy as np
 import os
 import time
+import math
 
 from datetime import datetime
 from numpy import ndarray
 from torch import Tensor
+from torch_geometric.utils import scatter
 from loss import GlobalMassConservationLoss, LocalMassConservationLoss
 from data.dataset_normalizer import DatasetNormalizer
 from typing import Optional, List
@@ -25,6 +27,7 @@ class ValidationStats:
         self.val_start_time = None
         self.val_end_time = None
         self.timestamps = []
+        self.model_forward_times = []
 
         # ======== Water volume stats ========
         self.pred_list = []
@@ -58,6 +61,7 @@ class ValidationStats:
         # ======== Physics-informed stats ========
         self.global_mass_loss_list = []
         self.local_mass_loss_list = []
+        self.coarse_local_mass_loss_lists = {}
 
         self.log = print
         if logger is not None and hasattr(logger, 'log'):
@@ -70,8 +74,21 @@ class ValidationStats:
         self.val_end_time = time.time()
     
     def get_inference_time(self):
+        """Mean synchronized model-forward latency, excluding warmup calls."""
+        return float(np.mean(self.model_forward_times)) if self.model_forward_times else math.nan
+
+    def get_evaluation_time_per_timestep(self):
+        """Full event evaluation wall time per output timestep."""
         num_timesteps = max(len(self.pred_list), len(self.edge_pred_list))
+        if not num_timesteps or self.val_start_time is None or self.val_end_time is None:
+            return math.nan
         return (self.val_end_time - self.val_start_time) / num_timesteps
+
+    def add_model_forward_time(self, elapsed_seconds: float):
+        self.model_forward_times.append(float(elapsed_seconds))
+
+    def get_total_coarse_local_mass_loss(self, level: int) -> float:
+        return float(np.sum(self.coarse_local_mass_loss_lists.get(level, [])))
     
     def get_avg_rmse(self) -> float:
         return float(np.mean(self.rmse_list))
@@ -172,6 +189,30 @@ class ValidationStats:
         local_mass_loss = local_mass_loss_func(pred, prev_node_pred, prev_edge_pred, rainfall, databatch, local_nodes_mask)
         self.local_mass_loss_list.append(local_mass_loss.cpu().item())
 
+        # Report the same signed fine residuals pooled by the existing hierarchy
+        # assignments. These diagnostics use all non-boundary nodes, regardless
+        # of the optional fine-node subset used by the legacy local metric.
+        hierarchy_levels = getattr(databatch, 'hierarchy_num_levels', None)
+        if hierarchy_levels is not None:
+            signed_residual = local_mass_loss_func.signed_node_residuals(
+                pred, prev_node_pred, prev_edge_pred, rainfall, databatch
+            )
+            for level in range(int(hierarchy_levels.item())):
+                cluster = getattr(databatch, f'hierarchy_{level}_cluster').long()
+                parent_count = int(getattr(databatch, f'hierarchy_{level}_num_nodes').item())
+                signed_residual = scatter(
+                    signed_residual, cluster, dim=0,
+                    dim_size=parent_count, reduce='sum'
+                )
+                parent_boundary = getattr(
+                    databatch, f'hierarchy_{level}_parent_boundary_mask', None
+                )
+                if parent_boundary is not None:
+                    signed_residual = signed_residual.masked_fill(parent_boundary.bool(), 0.0)
+                self.coarse_local_mass_loss_lists.setdefault(level, []).append(
+                    signed_residual.abs().sum().cpu().item()
+                )
+
     def print_stats_summary(self):
         if len(self.rmse_list) > 0:
             self.log(f'Average RMSE: {self.get_avg_rmse():.4e}')
@@ -205,17 +246,33 @@ class ValidationStats:
             self.log(f'\nTotal Global Mass Conservation Loss: {self.get_total_global_mass_loss():.4e}')
         if len(self.local_mass_loss_list) > 0:
             self.log(f'\nTotal Local Mass Conservation Loss: {self.get_total_local_mass_loss():.4e}')
+        for level in sorted(self.coarse_local_mass_loss_lists):
+            values = self.coarse_local_mass_loss_lists[level]
+            self.log(
+                f'Total Coarse Regional Residual Loss (level {level}): '
+                f'{self.get_total_coarse_local_mass_loss(level):.4e} '
+                f'(mean per timestep: {np.mean(values):.4e})'
+            )
 
         if self.val_start_time is not None and self.val_end_time is not None:
             self.log(f'\nValidation time: {self.val_end_time - self.val_start_time:.2f} seconds')
-            self.log(f'Inference time for one timestep: {self.get_inference_time():.4f} seconds')
+            self.log(f'Mean model forward time (warmup excluded): {self.get_inference_time():.6f} seconds')
+            self.log(
+                'Full evaluation time per timestep: '
+                f'{self.get_evaluation_time_per_timestep():.4f} seconds'
+            )
 
     def save_stats(self, filepath: str):
         dirname = os.path.dirname(filepath)
         if not os.path.exists(dirname):
             os.makedirs(dirname)
 
-        inference_time = self.get_inference_time() if self.val_start_time is not None and self.val_end_time is not None else None
+        inference_time = self.get_inference_time() if self.model_forward_times else None
+        evaluation_time = (
+            self.val_end_time - self.val_start_time
+            if self.val_start_time is not None and self.val_end_time is not None
+            else None
+        )
         stats = {
             'timestamps': self.timestamps,
             'pred': np.array(self.pred_list),
@@ -237,7 +294,16 @@ class ValidationStats:
             'edge_nse_flooded': np.array(self.edge_nse_flooded_list),
             'global_mass_loss': np.array(self.global_mass_loss_list),
             'local_mass_loss': np.array(self.local_mass_loss_list),
+            **{
+                f'coarse_local_mass_loss_level_{level}': np.array(values)
+                for level, values in self.coarse_local_mass_loss_lists.items()
+            },
+            'model_forward_times': np.array(self.model_forward_times),
             'inference_time': inference_time,
+            'model_forward_time_s_per_timestep': inference_time,
+            'timing_scope': 'synchronized_model_forward_mean_after_one_warmup_per_event',
+            'evaluation_time': evaluation_time,
+            'evaluation_time_per_timestep': self.get_evaluation_time_per_timestep(),
         }
         np.savez(filepath, **stats)
 

@@ -273,7 +273,7 @@ def main():
         logger.log(f'Using test dataset configuration: {test_dataset_config}')
 
         # Clear memory before loading test dataset
-        del dataset
+        del train_dataset, val_dataset
         gc.collect()
 
         storage_mode = dataset_parameters['storage_mode']

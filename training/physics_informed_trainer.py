@@ -40,6 +40,8 @@ class PhysicsInformedTrainer(BaseTrainer):
         self.use_physics_loss = use_global_loss or use_local_loss
         self.use_global_loss = use_global_loss
         self.use_local_loss = use_local_loss
+        self.latest_coarse_local_loss = torch.tensor(0.0)
+        self.latest_coarse_local_losses = {}
         self.delta_t = ds.timestep_interval
 
         if self.use_global_loss:
@@ -112,6 +114,7 @@ class PhysicsInformedTrainer(BaseTrainer):
         rainfall = physics_utils.get_rainfall(batch, current_timestep)
         local_physics_loss = self.local_loss_func(pred, prev_node_pred, prev_edge_pred, rainfall, batch)
         self.latest_coarse_local_loss = local_physics_loss.new_zeros(())
+        self.latest_coarse_local_losses = {}
         if self.use_coarse_local_loss:
             residual = self.local_loss_func.signed_node_residuals(
                 pred, prev_node_pred, prev_edge_pred, rainfall, batch
@@ -125,7 +128,9 @@ class PhysicsInformedTrainer(BaseTrainer):
                 if parent_boundary is not None:
                     residual = residual.masked_fill(parent_boundary.bool(), 0.0)
                 if configured_weight > 0:
-                    per_level.append((configured_weight, residual.abs().sum()))
+                    level_loss = residual.abs().sum()
+                    self.latest_coarse_local_losses[level] = level_loss
+                    per_level.append((configured_weight, level_loss))
             if per_level:
                 weight_sum = sum(weight for weight, _ in per_level)
                 self.latest_coarse_local_loss = sum(

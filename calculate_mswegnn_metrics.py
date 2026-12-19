@@ -213,7 +213,19 @@ def calculate_metrics(
                 ),
                 "csi_005m": csi(pred_depth, target_depth, 0.05),
                 "csi_030m": csi(pred_depth, target_depth, 0.30),
-                "inference_time_s_per_timestep": float(data["inference_time"]),
+                # New files carry a model-only, synchronized forward time.
+                # Older files only have inference_time, which was full event
+                # evaluation time divided by timestep count.
+                "model_forward_time_s_per_timestep": (
+                    float(data["model_forward_time_s_per_timestep"])
+                    if "model_forward_time_s_per_timestep" in data.files
+                    else np.nan
+                ),
+                "evaluation_time_s_per_timestep": (
+                    float(data["evaluation_time_per_timestep"])
+                    if "evaluation_time_per_timestep" in data.files
+                    else float(data["inference_time"])
+                ),
             })
 
     if not rows:
@@ -253,7 +265,8 @@ def main() -> None:
         "unit_discharge_mae_m2_per_s",
         "csi_005m",
         "csi_030m",
-        "inference_time_s_per_timestep",
+        "model_forward_time_s_per_timestep",
+        "evaluation_time_s_per_timestep",
     ]
     summary_stats = pd.DataFrame({
         "mean": results[metric_columns].mean(),

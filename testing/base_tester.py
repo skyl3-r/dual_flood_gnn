@@ -86,6 +86,10 @@ class BaseTester:
         losses = [abs(stat.get_total_local_mass_loss()) for stat in self.events_validation_stats]
         return np.mean(losses) if losses else 0.0
 
+    def get_avg_coarse_local_mass_loss(self, level: int) -> float:
+        losses = [stat.get_total_coarse_local_mass_loss(level) for stat in self.events_validation_stats]
+        return np.mean(losses) if losses else 0.0
+
     def save_stats(self, output_dir: str, stats_filename_prefix: Optional[str] = None):
         for event_idx, run_id in enumerate(self.dataset.event_run_ids):
             validation_stats = self.events_validation_stats[event_idx]

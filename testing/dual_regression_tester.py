@@ -1,5 +1,6 @@
 import torch
 import numpy as np
+import time
 
 from constants import TEST_LOCAL_MASS_LOSS_NODES
 from torch_geometric.loader import DataLoader
@@ -38,6 +39,16 @@ class DualRegressionTester(BaseTester):
             self.log('PHYSICS-BASED METRICS across events:')
             self.log(f'\tAverage Absolute Global Mass Conservation Loss: {self.get_avg_abs_global_mass_loss():.4e}')
             self.log(f'\tAverage Absolute Local Mass Conservation Loss: {self.get_avg_abs_local_mass_loss():.4e}')
+            levels = sorted({
+                level
+                for stats in self.events_validation_stats
+                for level in stats.coarse_local_mass_loss_lists
+            })
+            for level in levels:
+                self.log(
+                    f'\tAverage Coarse Regional Residual Loss (level {level}): '
+                    f'{self.get_avg_coarse_local_mass_loss(level):.4e}'
+                )
 
     def run_test_for_event(self, event_idx: int, validation_stats: ValidationStats):
         validation_stats.start_validate()
@@ -52,15 +63,31 @@ class DualRegressionTester(BaseTester):
                     f'Rollout length {event_end_idx} exceeds event length {dataset_event_length} for event {self.dataset.event_run_ids[event_idx]}.'
             event_dataset = self.dataset[event_start_idx:event_end_idx]
             dataloader = DataLoader(event_dataset, batch_size=1, shuffle=False) # Enforce batch size = 1 for autoregressive testing
+            model_warmed_up = False
 
             for graph in dataloader:
                 graph = graph.to(self.device)
 
                 x, edge_index, edge_attr = graph.x, graph.edge_index, graph.edge_attr
-                if getattr(self.model, 'requires_hierarchy', False):
-                    pred_diff, edge_pred_diff = self.model(x, edge_index, edge_attr, hierarchy=graph)
-                else:
-                    pred_diff, edge_pred_diff = self.model(x, edge_index, edge_attr)
+
+                def model_forward():
+                    if getattr(self.model, 'requires_hierarchy', False):
+                        return self.model(x, edge_index, edge_attr, hierarchy=graph)
+                    return self.model(x, edge_index, edge_attr)
+
+                # Warm up once per event so lazy CUDA setup and first-call
+                # overhead do not contaminate the reported per-step latency.
+                if not model_warmed_up:
+                    self._synchronize_device()
+                    model_forward()
+                    self._synchronize_device()
+                    model_warmed_up = True
+
+                self._synchronize_device()
+                forward_start = time.perf_counter()
+                pred_diff, edge_pred_diff = model_forward()
+                self._synchronize_device()
+                validation_stats.add_model_forward_time(time.perf_counter() - forward_start)
 
                 # Override boundary conditions in predictions
                 pred_diff[graph.boundary_nodes_mask] = graph.y[graph.boundary_nodes_mask]
@@ -103,6 +130,10 @@ class DualRegressionTester(BaseTester):
 
 
         validation_stats.end_validate()
+
+    def _synchronize_device(self):
+        if torch.device(self.device).type == 'cuda':
+            torch.cuda.synchronize(self.device)
 
     def get_avg_edge_rmse(self) -> float:
         edge_rmses = [stat.get_avg_edge_rmse() for stat in self.events_validation_stats]
