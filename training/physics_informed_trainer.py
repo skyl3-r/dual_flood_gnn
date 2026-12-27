@@ -42,6 +42,8 @@ class PhysicsInformedTrainer(BaseTrainer):
         self.use_local_loss = use_local_loss
         self.latest_coarse_local_loss = torch.tensor(0.0)
         self.latest_coarse_local_losses = {}
+        self.latest_fine_local_loss = torch.tensor(0.0)
+        self.latest_scaled_local_loss_components = {}
         self.delta_t = ds.timestep_interval
 
         if self.use_global_loss:
@@ -112,9 +114,12 @@ class PhysicsInformedTrainer(BaseTrainer):
                              batch,
                              current_timestep: Optional[int] = None) -> Tensor:
         rainfall = physics_utils.get_rainfall(batch, current_timestep)
-        local_physics_loss = self.local_loss_func(pred, prev_node_pred, prev_edge_pred, rainfall, batch)
+        fine_local_loss = self.local_loss_func(pred, prev_node_pred, prev_edge_pred, rainfall, batch)
+        local_physics_loss = fine_local_loss
+        self.latest_fine_local_loss = fine_local_loss
         self.latest_coarse_local_loss = local_physics_loss.new_zeros(())
         self.latest_coarse_local_losses = {}
+        coarse_components = {}
         if self.use_coarse_local_loss:
             residual = self.local_loss_func.signed_node_residuals(
                 pred, prev_node_pred, prev_edge_pred, rainfall, batch
@@ -130,14 +135,27 @@ class PhysicsInformedTrainer(BaseTrainer):
                 if configured_weight > 0:
                     level_loss = residual.abs().sum()
                     self.latest_coarse_local_losses[level] = level_loss
-                    per_level.append((configured_weight, level_loss))
+                    per_level.append((level, configured_weight, level_loss))
             if per_level:
-                weight_sum = sum(weight for weight, _ in per_level)
+                weight_sum = sum(weight for _, weight, _ in per_level)
                 self.latest_coarse_local_loss = sum(
-                    (weight / weight_sum) * value for weight, value in per_level
+                    (weight / weight_sum) * value for _, weight, value in per_level
                 )
+                for level, weight, value in per_level:
+                    coarse_components[level] = (weight / weight_sum) * value
                 local_physics_loss = local_physics_loss + self.latest_coarse_local_loss
         local_physics_loss = self._scale_local_mass_loss(epoch, basis_loss, local_physics_loss)
+        # The combined term above is the only value used to update the dynamic
+        # scaler. These component values use the resulting scale without
+        # updating its history again, and therefore sum to the objective term.
+        multiplier = 1.0 if epoch < self.num_epochs_dyn_loss else self.local_mass_loss_weight
+        self.latest_scaled_local_loss_components = {
+            'fine': self.local_loss_scaler.scale_loss(fine_local_loss) * multiplier
+        }
+        for level, value in coarse_components.items():
+            self.latest_scaled_local_loss_components[f'coarse_level_{level}'] = (
+                self.local_loss_scaler.scale_loss(value) * multiplier
+            )
         return local_physics_loss
 
     def _log_epoch_physics_loss(self, global_mass_epoch_loss: float, local_mass_epoch_loss: float):
@@ -146,7 +164,7 @@ class PhysicsInformedTrainer(BaseTrainer):
             self.training_stats.add_loss_component('global_physics_loss', global_mass_epoch_loss)
 
         if self.use_local_loss:
-            self.training_stats.log(f'\tLocal Physics Loss: {local_mass_epoch_loss:.4e}')
+            self.training_stats.log(f'\tLocal Physics Loss (combined): {local_mass_epoch_loss:.4e}')
             self.training_stats.add_loss_component('local_physics_loss', local_mass_epoch_loss)
 
 # ========= Methods for scaling losses =========
@@ -182,3 +200,4 @@ class PhysicsInformedTrainer(BaseTrainer):
 
         if self.use_local_loss:
             self.training_stats.add_additional_info('local_scaled_loss_ratios', self.local_loss_scaler.scaled_loss_ratio_history)
+            self.training_stats.add_additional_info('local_loss_final_scale', self.local_loss_scaler.scale)

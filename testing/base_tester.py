@@ -14,6 +14,7 @@ class BaseTester:
                  rollout_start: int = 0,
                  rollout_timesteps: Optional[int] = None,
                  include_physics_loss: bool = True,
+                 physics_loss_config: Optional[dict] = None,
                  logger: Logger = None,
                  device: str = 'cpu'):
         self.model = model
@@ -21,6 +22,7 @@ class BaseTester:
         self.rollout_start = rollout_start
         self.rollout_timesteps = rollout_timesteps
         self.include_physics_loss = include_physics_loss
+        self.physics_loss_config = physics_loss_config or {}
         self.logger = logger
         self.device = device
         self.events_validation_stats: List[ValidationStats] = []
@@ -89,6 +91,25 @@ class BaseTester:
     def get_avg_coarse_local_mass_loss(self, level: int) -> float:
         losses = [stat.get_total_coarse_local_mass_loss(level) for stat in self.events_validation_stats]
         return np.mean(losses) if losses else 0.0
+
+    def get_avg_weighted_local_loss_contribution(self) -> float:
+        totals = [sum(stat.weighted_local_loss_contribution_lists) for stat in self.events_validation_stats
+                  if stat.weighted_local_loss_contribution_lists]
+        return float(np.mean(totals)) if totals else 0.0
+
+    def get_avg_weighted_fine_local_contribution(self) -> float:
+        totals = [sum(stat.weighted_fine_local_contribution_lists) for stat in self.events_validation_stats
+                  if stat.weighted_fine_local_contribution_lists]
+        return float(np.mean(totals)) if totals else 0.0
+
+    def get_avg_weighted_coarse_local_contribution(self, level: int) -> float:
+        totals = [sum(stat.weighted_coarse_local_contribution_lists.get(level, []))
+                  for stat in self.events_validation_stats]
+        return float(np.mean(totals)) if totals else 0.0
+
+    def get_avg_fine_local_residual_l1(self) -> float:
+        totals = [sum(stat.fine_local_residual_l1_lists) for stat in self.events_validation_stats]
+        return float(np.mean(totals)) if totals else 0.0
 
     def save_stats(self, output_dir: str, stats_filename_prefix: Optional[str] = None):
         for event_idx, run_id in enumerate(self.dataset.event_run_ids):

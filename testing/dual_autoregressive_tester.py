@@ -18,7 +18,8 @@ class DualAutoregressiveTester(BaseTester):
             validation_stats = ValidationStats(logger=self.logger,
                                                 normalizer=self.dataset.normalizer,
                                                 is_normalized=self.dataset.is_normalized,
-                                                delta_t=self.dataset.timestep_interval)
+                                                delta_t=self.dataset.timestep_interval,
+                                                physics_loss_config=self.physics_loss_config)
             self.run_test_for_event(event_idx, validation_stats)
             validation_stats.print_stats_summary()
             self.events_validation_stats.append(validation_stats)
@@ -37,6 +38,34 @@ class DualAutoregressiveTester(BaseTester):
             self.log('PHYSICS-BASED METRICS across events:')
             self.log(f'\tAverage Absolute Global Mass Conservation Loss: {self.get_avg_abs_global_mass_loss():.4e}')
             self.log(f'\tAverage Absolute Local Mass Conservation Loss: {self.get_avg_abs_local_mass_loss():.4e}')
+            self.log(f'\tAverage Fine Local Residual L1 (raw): {self.get_avg_fine_local_residual_l1():.4e}')
+            levels = sorted({
+                level for stats in self.events_validation_stats
+                for level in stats.coarse_local_mass_loss_lists
+            })
+            for level in levels:
+                self.log(
+                    f'\tAverage Coarse Regional Residual Loss (level {level}, raw): '
+                    f'{self.get_avg_coarse_local_mass_loss(level):.4e}'
+                )
+            if any(stats.weighted_local_loss_contribution_lists for stats in self.events_validation_stats):
+                self.log(
+                    f'\tAverage Local Physics Loss (weighted contribution): '
+                    f'{self.get_avg_weighted_local_loss_contribution():.4e}'
+                )
+                self.log(
+                    f'\tAverage Fine Local Physics Loss (weighted contribution): '
+                    f'{self.get_avg_weighted_fine_local_contribution():.4e}'
+                )
+                weighted_levels = sorted({
+                    level for stats in self.events_validation_stats
+                    for level in stats.weighted_coarse_local_contribution_lists
+                })
+                for level in weighted_levels:
+                    self.log(
+                        f'\tAverage Coarse Local Physics Loss, level {level} (weighted contribution): '
+                        f'{self.get_avg_weighted_coarse_local_contribution(level):.4e}'
+                    )
 
     def run_test_for_event(self, event_idx: int, validation_stats: ValidationStats):
         validation_stats.start_validate()

@@ -48,7 +48,8 @@ def run_test(model: torch.nn.Module,
              rollout_timesteps: Optional[int] = None,
              output_dir: Optional[str] = None,
              device: str = 'cpu',
-             autoregressive: bool = False):
+             autoregressive: bool = False,
+             physics_loss_config: Optional[Dict] = None):
     log_test_config = {'rollout_start': rollout_start, 'rollout_timesteps': rollout_timesteps}
     logger.log(f'Using testing configuration: {log_test_config}')
 
@@ -58,6 +59,7 @@ def run_test(model: torch.nn.Module,
         'rollout_start': rollout_start,
         'rollout_timesteps': rollout_timesteps,
         'include_physics_loss': True,
+        'physics_loss_config': physics_loss_config or {},
         'logger': logger,
         'device': device,
     }
@@ -146,6 +148,26 @@ def main():
         rollout_start = test_config['rollout_start']
         rollout_timesteps = test_config['rollout_timesteps']
         output_dir = test_config['output_dir']
+        physics_loss_config = dict(config.get('loss_func_parameters', {}))
+        if physics_loss_config.get('use_local_mass_loss', False):
+            stats_dir = config.get('training_parameters', {}).get('stats_dir')
+            model_stem = os.path.splitext(os.path.basename(args.model_path))[0]
+            train_stats_path = (
+                os.path.join(stats_dir, f'{model_stem}_train_stats.npz') if stats_dir else None
+            )
+            trained_scale = None
+            if train_stats_path and os.path.isfile(train_stats_path):
+                with np.load(train_stats_path) as train_stats:
+                    if 'local_loss_final_scale' in train_stats:
+                        trained_scale = float(train_stats['local_loss_final_scale'])
+            if trained_scale is not None:
+                physics_loss_config['local_mass_loss_scale'] = trained_scale
+                logger.log(f'Using trained local physics loss scale for test contributions: {trained_scale:.4e}')
+            elif config['training_parameters'].get('num_epochs_dyn_loss', 0) > 0:
+                logger.log(
+                    'WARNING: matching training stats with local_loss_final_scale were not found; '
+                    'test contributions use the configured local_mass_loss_scale.'
+                )
         run_test(model=model,
                  model_path=args.model_path,
                  dataset=dataset,
@@ -154,7 +176,8 @@ def main():
                  rollout_timesteps=rollout_timesteps,
                  output_dir=output_dir,
                  device=args.device,
-                 autoregressive=config['training_parameters']['autoregressive']['enabled'])
+                 autoregressive=config['training_parameters']['autoregressive']['enabled'],
+                 physics_loss_config=physics_loss_config)
 
         logger.log('================================================')
     except Exception:

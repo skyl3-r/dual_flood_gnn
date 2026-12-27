@@ -34,7 +34,8 @@ class DualAutoregressiveTrainer(NodeAutoregressiveTrainer, EdgeAutoregressiveTra
             train_start_time = time.time()
 
             train_losses = self._train_model(epoch, current_num_timesteps)
-            epoch_loss, pred_epoch_loss, edge_pred_epoch_loss, global_mass_epoch_loss, local_mass_epoch_loss = train_losses
+            (epoch_loss, pred_epoch_loss, edge_pred_epoch_loss, global_mass_epoch_loss,
+             local_mass_epoch_loss, local_component_epoch_losses) = train_losses
 
             logging_str = f'Epoch [{epoch + 1}/{self.num_epochs}]\n'
             logging_str += f'\tLoss: {epoch_loss:.4e}\n'
@@ -48,6 +49,17 @@ class DualAutoregressiveTrainer(NodeAutoregressiveTrainer, EdgeAutoregressiveTra
 
             if self.use_physics_loss:
                 self._log_epoch_physics_loss(global_mass_epoch_loss, local_mass_epoch_loss)
+                if self.use_local_loss:
+                    for name, value in local_component_epoch_losses.items():
+                        if name == 'fine':
+                            label = 'Fine Local Physics Loss (weighted contribution)'
+                            stats_name = 'local_physics_loss_fine'
+                        else:
+                            level = int(name.removeprefix('coarse_level_'))
+                            label = f'Coarse Local Physics Loss, level {level} (weighted contribution)'
+                            stats_name = f'local_physics_loss_coarse_level_{level}'
+                        self.training_stats.log(f'\t{label}: {value:.4e}')
+                        self.training_stats.add_loss_component(stats_name, value)
 
             self._update_loss_scaler_for_epoch(epoch)
 
@@ -87,13 +99,15 @@ class DualAutoregressiveTrainer(NodeAutoregressiveTrainer, EdgeAutoregressiveTra
         self.training_stats.add_additional_info('edge_scaled_loss_ratios', self.edge_loss_scaler.scaled_loss_ratio_history)
         self._add_scaled_physics_loss_history()
 
-    def _train_model(self, epoch: int, current_num_timesteps: int) -> Tuple[float, float, float, float, float]:
+    def _train_model(self, epoch: int, current_num_timesteps: int) -> Tuple[float, float, float, float, float, dict]:
         self.model.train()
 
         running_pred_loss = 0.0
         running_edge_pred_loss = 0.0
         running_global_mass_loss = 0.0
         running_local_mass_loss = 0.0
+        component_names = ['fine'] + [f'coarse_level_{i}' for i, weight in enumerate(self.coarse_local_mass_loss_weights) if weight > 0]
+        running_local_components = {name: 0.0 for name in component_names}
 
         for batch in self.dataloader:
             self.optimizer.zero_grad()
@@ -106,6 +120,7 @@ class DualAutoregressiveTrainer(NodeAutoregressiveTrainer, EdgeAutoregressiveTra
             total_batch_edge_pred_loss = 0.0
             total_batch_global_mass_loss = 0.0
             total_batch_local_mass_loss = 0.0
+            total_batch_local_components = {name: 0.0 for name in component_names}
 
             sliding_window = x[:, self.start_node_target_idx:self.end_node_target_idx].clone()
             edge_sliding_window = edge_attr[:, self.start_edge_target_idx:self.end_edge_target_idx].clone()
@@ -145,6 +160,10 @@ class DualAutoregressiveTrainer(NodeAutoregressiveTrainer, EdgeAutoregressiveTra
                                                                      current_timestep=i)
                     total_batch_global_mass_loss += global_loss.item()
                     total_batch_local_mass_loss += local_loss.item()
+                    for name in component_names:
+                        component = self.latest_scaled_local_loss_components.get(name)
+                        if component is not None:
+                            total_batch_local_components[name] += component.item()
                     step_loss = step_loss + global_loss + local_loss
 
                 total_batch_loss = total_batch_loss + step_loss
@@ -168,13 +187,19 @@ class DualAutoregressiveTrainer(NodeAutoregressiveTrainer, EdgeAutoregressiveTra
             running_edge_pred_loss += avg_edge_pred_loss
             running_global_mass_loss += avg_global_mass_loss
             running_local_mass_loss += avg_local_mass_loss
+            for name in component_names:
+                running_local_components[name] += total_batch_local_components[name] / current_num_timesteps
 
         running_loss = running_pred_loss + running_edge_pred_loss + running_global_mass_loss + running_local_mass_loss
         running_losses = (running_loss, running_pred_loss, running_edge_pred_loss, running_global_mass_loss, running_local_mass_loss)
         epoch_losses = train_utils.divide_losses(running_losses, len(self.dataloader))
         epoch_loss, pred_epoch_loss, edge_pred_epoch_loss, global_mass_epoch_loss, local_mass_epoch_loss = epoch_losses
 
-        return epoch_loss, pred_epoch_loss, edge_pred_epoch_loss, global_mass_epoch_loss, local_mass_epoch_loss
+        avg_local_components = {
+            name: value / len(self.dataloader) for name, value in running_local_components.items()
+        }
+        return (epoch_loss, pred_epoch_loss, edge_pred_epoch_loss, global_mass_epoch_loss,
+                local_mass_epoch_loss, avg_local_components)
 
     def validate(self, rollout_timesteps: int):
         self.model.eval()

@@ -30,10 +30,12 @@ class DualRegressionTrainer(NodeRegressionTrainer, EdgeRegressionTrainer):
             running_edge_pred_loss = 0.0
             running_global_mass_loss = 0.0
             running_local_mass_loss = 0.0
-            running_coarse_local_losses = {
-                level: 0.0 for level, weight in enumerate(self.coarse_local_mass_loss_weights)
+            local_component_names = ['fine'] + [
+                f'coarse_level_{level}'
+                for level, weight in enumerate(self.coarse_local_mass_loss_weights)
                 if weight > 0
-            }
+            ]
+            running_local_components = {name: 0.0 for name in local_component_names}
 
             for batch in self.dataloader:
                 self.optimizer.zero_grad()
@@ -64,8 +66,10 @@ class DualRegressionTrainer(NodeRegressionTrainer, EdgeRegressionTrainer):
                                                                      curr_face_flow, pred_loss, batch)
                     running_global_mass_loss += global_loss.item()
                     running_local_mass_loss += local_loss.item()
-                    for level, coarse_loss in self.latest_coarse_local_losses.items():
-                        running_coarse_local_losses[level] += coarse_loss.item()
+                    for name in local_component_names:
+                        component = self.latest_scaled_local_loss_components.get(name)
+                        if component is not None:
+                            running_local_components[name] += component.item()
                     loss = loss + global_loss + local_loss
 
                 loss.backward()
@@ -88,14 +92,18 @@ class DualRegressionTrainer(NodeRegressionTrainer, EdgeRegressionTrainer):
 
             if self.use_physics_loss:
                 self._log_epoch_physics_loss(global_mass_epoch_loss, local_mass_epoch_loss)
-            for level, total_coarse_loss in running_coarse_local_losses.items():
-                mean_coarse_loss = total_coarse_loss / len(self.dataloader)
-                self.training_stats.log(
-                    f'\tCoarse Regional Residual Loss (level {level}): {mean_coarse_loss:.4e}'
-                )
-                self.training_stats.add_loss_component(
-                    f'coarse_local_residual_loss_level_{level}', mean_coarse_loss
-                )
+                if self.use_local_loss:
+                    for name, total_component in running_local_components.items():
+                        mean_component = total_component / len(self.dataloader)
+                        if name == 'fine':
+                            label = 'Fine Local Physics Loss (weighted contribution)'
+                            stats_name = 'local_physics_loss_fine'
+                        else:
+                            level = int(name.removeprefix('coarse_level_'))
+                            label = f'Coarse Local Physics Loss, level {level} (weighted contribution)'
+                            stats_name = f'local_physics_loss_coarse_level_{level}'
+                        self.training_stats.log(f'\t{label}: {mean_component:.4e}')
+                        self.training_stats.add_loss_component(stats_name, mean_component)
 
             self._update_loss_scaler_for_epoch(epoch)
 

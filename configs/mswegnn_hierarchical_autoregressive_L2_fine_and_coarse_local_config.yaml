@@ -1,4 +1,4 @@
-# Second-version two-level autoregressive METIS hierarchical DUALFloodGNN configuration (standard).
+# Two-level autoregressive hierarchical DUALFloodGNN configuration (fine and coarse local physics; global loss off).
 
 dataset_parameters:
   storage_mode: "memory"
@@ -23,8 +23,8 @@ dataset_parameters:
 
 training_parameters:
   log_path: null
-  model_dir: "saved_models/mswegnn_hierarchical_autoregressive_L2_standard"
-  stats_dir: "training_stats/mswegnn_hierarchical_autoregressive_L2_standard"
+  model_dir: "saved_models/mswegnn_hierarchical_autoregressive_L2_fine_and_coarse_local"
+  stats_dir: "training_stats/mswegnn_hierarchical_autoregressive_L2_fine_and_coarse_local"
   checkpoint_path: null
   num_epochs: 300
   num_epochs_dyn_loss: 0
@@ -64,7 +64,7 @@ loss_func_parameters:
 
 testing_parameters:
   log_path: null
-  output_dir: "saved_metrics/mswegnn_hierarchical_autoregressive_L2_standard"
+  output_dir: "saved_metrics/mswegnn_hierarchical_autoregressive_L2_fine_and_coarse_local"
   rollout_start: 0
   rollout_timesteps: null
 
