@@ -29,6 +29,12 @@ def load_dataset(config: Dict, args: Namespace, logger: Logger) -> Tuple[FloodEv
     root_dir = dataset_parameters['root_dir']
     train_dataset_parameters = dataset_parameters['training']
     loss_func_parameters = config['loss_func_parameters']
+    if 'coarse_local_mass_loss_weights' in loss_func_parameters:
+        raise ValueError(
+            'coarse_local_mass_loss_weights is no longer supported; use '
+            'local_mass_loss_weights_per_resolution with [fine, coarse level 0, ...] ordering.'
+        )
+    resolution_weights = loss_func_parameters.get('local_mass_loss_weights_per_resolution', [])
     base_datset_config = {
         'root_dir': root_dir,
         'features_stats_file': dataset_parameters['features_stats_file'],
@@ -42,7 +48,7 @@ def load_dataset(config: Dict, args: Namespace, logger: Logger) -> Tuple[FloodEv
         'hierarchy_ratios': dataset_parameters.get('hierarchy_ratios'),
         'with_global_mass_loss': loss_func_parameters['use_global_mass_loss'],
         'with_local_mass_loss': (loss_func_parameters['use_local_mass_loss'] or
-                                 any(float(w) > 0 for w in loss_func_parameters.get('coarse_local_mass_loss_weights', []))),
+                                 any(float(w) > 0 for w in resolution_weights)),
         'debug': args.debug,
         'logger': logger,
         'force_reload': True,
@@ -287,6 +293,17 @@ def main():
         rollout_start = test_config['rollout_start']
         rollout_timesteps = test_config['rollout_timesteps']
         output_dir = test_config['output_dir']
+        test_physics_loss_config = dict(config.get('loss_func_parameters', {}))
+        if test_physics_loss_config.get('use_local_mass_loss', False):
+            train_stats_path = os.path.join(
+                stats_dir, f'{os.path.splitext(os.path.basename(model_path))[0]}_train_stats.npz'
+            ) if stats_dir else None
+            if train_stats_path and os.path.isfile(train_stats_path):
+                with np.load(train_stats_path, allow_pickle=True) as train_stats:
+                    if 'local_loss_final_scale' in train_stats.files:
+                        test_physics_loss_config['local_mass_loss_scale'] = float(
+                            train_stats['local_loss_final_scale']
+                        )
         run_test(model=model,
                  model_path=model_path,
                  dataset=dataset,
@@ -294,7 +311,9 @@ def main():
                  rollout_start=rollout_start,
                  rollout_timesteps=rollout_timesteps,
                  output_dir=output_dir,
-                 device=args.device)
+                 device=args.device,
+                 autoregressive=config['training_parameters']['autoregressive'].get('enabled', False),
+                 physics_loss_config=test_physics_loss_config)
 
         logger.log('================================================')
 

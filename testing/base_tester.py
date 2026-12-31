@@ -84,31 +84,22 @@ class BaseTester:
         losses = [abs(stat.get_total_global_mass_loss()) for stat in self.events_validation_stats]
         return np.mean(losses) if losses else 0.0
 
-    def get_avg_abs_local_mass_loss(self) -> float:
-        losses = [abs(stat.get_total_local_mass_loss()) for stat in self.events_validation_stats]
+    def get_avg_abs_raw_local_residual_signed_net_selected_nodes(self) -> float:
+        losses = [abs(stat.get_total_raw_local_residual_signed_net()) for stat in self.events_validation_stats]
         return np.mean(losses) if losses else 0.0
 
-    def get_avg_coarse_local_mass_loss(self, level: int) -> float:
-        losses = [stat.get_total_coarse_local_mass_loss(level) for stat in self.events_validation_stats]
+    def get_avg_raw_local_residual_l1(self, resolution: int) -> float:
+        losses = [stat.get_total_raw_local_residual_l1(resolution) for stat in self.events_validation_stats]
         return np.mean(losses) if losses else 0.0
 
-    def get_avg_weighted_local_loss_contribution(self) -> float:
-        totals = [sum(stat.weighted_local_loss_contribution_lists) for stat in self.events_validation_stats
-                  if stat.weighted_local_loss_contribution_lists]
+    def get_avg_weighted_local_physics_loss_total(self) -> float:
+        totals = [sum(stat.weighted_local_physics_loss_total_lists) for stat in self.events_validation_stats
+                  if stat.weighted_local_physics_loss_total_lists]
         return float(np.mean(totals)) if totals else 0.0
 
-    def get_avg_weighted_fine_local_contribution(self) -> float:
-        totals = [sum(stat.weighted_fine_local_contribution_lists) for stat in self.events_validation_stats
-                  if stat.weighted_fine_local_contribution_lists]
-        return float(np.mean(totals)) if totals else 0.0
-
-    def get_avg_weighted_coarse_local_contribution(self, level: int) -> float:
-        totals = [sum(stat.weighted_coarse_local_contribution_lists.get(level, []))
+    def get_avg_weighted_local_physics_loss_resolution(self, resolution: int) -> float:
+        totals = [sum(stat.weighted_local_physics_loss_by_resolution.get(resolution, []))
                   for stat in self.events_validation_stats]
-        return float(np.mean(totals)) if totals else 0.0
-
-    def get_avg_fine_local_residual_l1(self) -> float:
-        totals = [sum(stat.fine_local_residual_l1_lists) for stat in self.events_validation_stats]
         return float(np.mean(totals)) if totals else 0.0
 
     def save_stats(self, output_dir: str, stats_filename_prefix: Optional[str] = None):

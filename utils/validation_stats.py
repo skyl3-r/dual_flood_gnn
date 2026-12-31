@@ -26,6 +26,11 @@ class ValidationStats:
         self.is_normalized = is_normalized
         self.delta_t = delta_t
         self.physics_loss_config = physics_loss_config or {}
+        if 'coarse_local_mass_loss_weights' in self.physics_loss_config:
+            raise ValueError(
+                'coarse_local_mass_loss_weights is no longer supported; use '
+                'local_mass_loss_weights_per_resolution.'
+            )
         self.val_start_time = None
         self.val_end_time = None
         self.timestamps = []
@@ -62,12 +67,10 @@ class ValidationStats:
 
         # ======== Physics-informed stats ========
         self.global_mass_loss_list = []
-        self.local_mass_loss_list = []
-        self.coarse_local_mass_loss_lists = {}
-        self.fine_local_residual_l1_lists = []
-        self.weighted_local_loss_contribution_lists = []
-        self.weighted_fine_local_contribution_lists = []
-        self.weighted_coarse_local_contribution_lists = {}
+        self.raw_local_residual_signed_net_lists = []
+        self.raw_local_residual_l1_by_resolution = {}
+        self.weighted_local_physics_loss_total_lists = []
+        self.weighted_local_physics_loss_by_resolution = {}
 
         self.log = print
         if logger is not None and hasattr(logger, 'log'):
@@ -93,8 +96,8 @@ class ValidationStats:
     def add_model_forward_time(self, elapsed_seconds: float):
         self.model_forward_times.append(float(elapsed_seconds))
 
-    def get_total_coarse_local_mass_loss(self, level: int) -> float:
-        return float(np.sum(self.coarse_local_mass_loss_lists.get(level, [])))
+    def get_total_raw_local_residual_l1(self, resolution: int) -> float:
+        return float(np.sum(self.raw_local_residual_l1_by_resolution.get(resolution, [])))
     
     def get_avg_rmse(self) -> float:
         return float(np.mean(self.rmse_list))
@@ -117,8 +120,8 @@ class ValidationStats:
     def get_total_global_mass_loss(self) -> float:
         return float(np.sum(self.global_mass_loss_list))
 
-    def get_total_local_mass_loss(self) -> float:
-        return float(np.sum(self.local_mass_loss_list))
+    def get_total_raw_local_residual_signed_net(self) -> float:
+        return float(np.sum(self.raw_local_residual_signed_net_lists))
 
     def update_stats_for_timestep(self,
                                   pred: Tensor,
@@ -193,7 +196,7 @@ class ValidationStats:
             local_nodes_mask = np.isin(np.arange(databatch.num_nodes), local_mass_nodes)
 
         local_mass_loss = local_mass_loss_func(pred, prev_node_pred, prev_edge_pred, rainfall, databatch, local_nodes_mask)
-        self.local_mass_loss_list.append(local_mass_loss.cpu().item())
+        self.raw_local_residual_signed_net_lists.append(local_mass_loss.cpu().item())
 
         # Report the same signed fine residuals pooled by the existing hierarchy
         # assignments. These diagnostics use all non-boundary nodes, regardless
@@ -201,20 +204,7 @@ class ValidationStats:
         signed_residual = local_mass_loss_func.signed_node_residuals(
             pred, prev_node_pred, prev_edge_pred, rainfall, databatch
         )
-        fine_residual_l1 = signed_residual.abs().sum().cpu().item()
-        self.fine_local_residual_l1_lists.append(fine_residual_l1)
-
-        scale = float(self.physics_loss_config.get('local_mass_loss_scale', 1.0))
-        importance_weight = float(self.physics_loss_config.get('local_mass_loss_weight', 1.0))
-        objective_factor = scale * importance_weight
-        coarse_weights = [
-            float(weight) for weight in self.physics_loss_config.get('coarse_local_mass_loss_weights', [])
-        ]
-        positive_weight_sum = sum(weight for weight in coarse_weights if weight > 0)
-        local_objective_enabled = (
-            self.physics_loss_config.get('use_local_mass_loss', False) or positive_weight_sum > 0
-        )
-        weighted_coarse = 0.0
+        per_resolution_raw = {0: signed_residual.abs().sum().cpu().item()}
         hierarchy_levels = getattr(databatch, 'hierarchy_num_levels', None)
         if hierarchy_levels is not None:
             for level in range(int(hierarchy_levels.item())):
@@ -229,24 +219,39 @@ class ValidationStats:
                 )
                 if parent_boundary is not None:
                     coarse_residual = coarse_residual.masked_fill(parent_boundary.bool(), 0.0)
-                coarse_raw_loss = coarse_residual.abs().sum().cpu().item()
-                self.coarse_local_mass_loss_lists.setdefault(level, []).append(
-                    coarse_raw_loss
-                )
-                configured_weight = coarse_weights[level] if level < len(coarse_weights) else 0.0
-                if configured_weight > 0 and positive_weight_sum > 0:
-                    weighted_coarse += (configured_weight / positive_weight_sum) * coarse_raw_loss
-                    if local_objective_enabled:
-                        self.weighted_coarse_local_contribution_lists.setdefault(level, []).append(
-                            objective_factor * (configured_weight / positive_weight_sum) * coarse_raw_loss
-                        )
+                per_resolution_raw[level + 1] = coarse_residual.abs().sum().cpu().item()
 
-        weighted_fine = objective_factor * fine_residual_l1
-        if local_objective_enabled:
-            self.weighted_fine_local_contribution_lists.append(weighted_fine)
-            self.weighted_local_loss_contribution_lists.append(
-                weighted_fine + objective_factor * weighted_coarse
+        for resolution, raw_value in per_resolution_raw.items():
+            self.raw_local_residual_l1_by_resolution.setdefault(resolution, []).append(raw_value)
+
+        configured_weights = self.physics_loss_config.get('local_mass_loss_weights_per_resolution')
+        if configured_weights is None:
+            configured_weights = [1.0 if self.physics_loss_config.get('use_local_mass_loss', False) else 0.0]
+            configured_weights.extend([0.0] * (len(per_resolution_raw) - 1))
+        configured_weights = [float(weight) for weight in configured_weights]
+        if any(not math.isfinite(weight) or weight < 0 for weight in configured_weights):
+            raise ValueError('local_mass_loss_weights_per_resolution must be finite and non-negative')
+        if len(configured_weights) != len(per_resolution_raw):
+            raise ValueError(
+                'local_mass_loss_weights_per_resolution must have one entry for the fine graph '
+                'and each coarse resolution in test data '
+                f'(expected {len(per_resolution_raw)}, got {len(configured_weights)}).'
             )
+
+        local_objective_enabled = (
+            bool(self.physics_loss_config.get('use_local_mass_loss', False))
+            or any(weight > 0 for weight in configured_weights)
+        )
+        if local_objective_enabled:
+            scale = float(self.physics_loss_config.get('local_mass_loss_scale', 1.0))
+            importance_weight = float(self.physics_loss_config.get('local_mass_loss_weight', 1.0))
+            objective_factor = scale * importance_weight
+            weighted_total = 0.0
+            for resolution, raw_value in per_resolution_raw.items():
+                weighted_value = objective_factor * configured_weights[resolution] * raw_value
+                self.weighted_local_physics_loss_by_resolution.setdefault(resolution, []).append(weighted_value)
+                weighted_total += weighted_value
+            self.weighted_local_physics_loss_total_lists.append(weighted_total)
 
     def print_stats_summary(self):
         if len(self.rmse_list) > 0:
@@ -279,34 +284,29 @@ class ValidationStats:
 
         if len(self.global_mass_loss_list) > 0:
             self.log(f'\nTotal Global Mass Conservation Loss: {self.get_total_global_mass_loss():.4e}')
-        if len(self.local_mass_loss_list) > 0:
-            self.log(f'\nTotal Local Mass Conservation Loss (raw signed net): {self.get_total_local_mass_loss():.4e}')
-        if self.fine_local_residual_l1_lists:
+        if self.raw_local_residual_signed_net_lists:
             self.log(
-                f'Total Fine Local Residual L1 (raw): '
-                f'{np.sum(self.fine_local_residual_l1_lists):.4e}'
+                f'\nTotal Raw Local Residual Signed Net (selected nodes): '
+                f'{self.get_total_raw_local_residual_signed_net():.4e}'
             )
-        for level in sorted(self.coarse_local_mass_loss_lists):
-            values = self.coarse_local_mass_loss_lists[level]
+        for resolution in sorted(self.raw_local_residual_l1_by_resolution):
+            values = self.raw_local_residual_l1_by_resolution[resolution]
             self.log(
-                f'Total Coarse Regional Residual Loss (level {level}): '
-                f'{self.get_total_coarse_local_mass_loss(level):.4e} '
+                f'Total Raw Local Residual L1, resolution {resolution}: '
+                f'{self.get_total_raw_local_residual_l1(resolution):.4e} '
                 f'(mean per timestep: {np.mean(values):.4e})'
             )
 
-        if self.weighted_local_loss_contribution_lists:
+        if self.weighted_local_physics_loss_total_lists:
             self.log(
-                f'Total Local Physics Loss (weighted contribution): '
-                f'{np.sum(self.weighted_local_loss_contribution_lists):.4e}'
+                f'Total Weighted Local Physics Loss: '
+                f'{np.sum(self.weighted_local_physics_loss_total_lists):.4e}'
             )
-            self.log(
-                f'\tFine Local Physics Loss (weighted contribution): '
-                f'{np.sum(self.weighted_fine_local_contribution_lists):.4e}'
-            )
-            for level in sorted(self.weighted_coarse_local_contribution_lists):
+            for resolution in sorted(self.weighted_local_physics_loss_by_resolution):
+                graph_part = 'fine' if resolution == 0 else f'coarse level {resolution - 1}'
                 self.log(
-                    f'\tCoarse Local Physics Loss, level {level} (weighted contribution): '
-                    f'{np.sum(self.weighted_coarse_local_contribution_lists[level]):.4e}'
+                    f'\tWeighted Local Physics Loss, resolution {resolution} ({graph_part}): '
+                    f'{np.sum(self.weighted_local_physics_loss_by_resolution[resolution]):.4e}'
                 )
 
         if self.val_start_time is not None and self.val_end_time is not None:
@@ -348,17 +348,15 @@ class ValidationStats:
             'edge_nse': np.array(self.edge_nse_list),
             'edge_nse_flooded': np.array(self.edge_nse_flooded_list),
             'global_mass_loss': np.array(self.global_mass_loss_list),
-            'local_mass_loss': np.array(self.local_mass_loss_list),
-            'fine_local_residual_l1': np.array(self.fine_local_residual_l1_lists),
-            'weighted_local_loss_contribution': np.array(self.weighted_local_loss_contribution_lists),
-            'weighted_fine_local_contribution': np.array(self.weighted_fine_local_contribution_lists),
+            'raw_local_residual_signed_net_selected_nodes': np.array(self.raw_local_residual_signed_net_lists),
+            'weighted_local_physics_loss_total': np.array(self.weighted_local_physics_loss_total_lists),
             **{
-                f'coarse_local_mass_loss_level_{level}': np.array(values)
-                for level, values in self.coarse_local_mass_loss_lists.items()
+                f'raw_local_residual_l1_resolution_{resolution}': np.array(values)
+                for resolution, values in self.raw_local_residual_l1_by_resolution.items()
             },
             **{
-                f'weighted_coarse_local_contribution_level_{level}': np.array(values)
-                for level, values in self.weighted_coarse_local_contribution_lists.items()
+                f'weighted_local_physics_loss_resolution_{resolution}': np.array(values)
+                for resolution, values in self.weighted_local_physics_loss_by_resolution.items()
             },
             'model_forward_times': np.array(self.model_forward_times),
             'inference_time': inference_time,

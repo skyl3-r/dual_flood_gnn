@@ -26,7 +26,10 @@ class NodeRegressionTester(BaseTester):
         self.log(f'Average Node RMSE across events: {self.get_avg_node_rmse():.4e}')
         if self.include_physics_loss:
             self.log(f'Average Absolute Global Mass Conservation Loss across events: {self.get_avg_abs_global_mass_loss():.4e}')
-            self.log(f'Average Absolute Local Mass Conservation Loss across events: {self.get_avg_abs_local_mass_loss():.4e}')
+            self.log(
+                f'Average Absolute Raw Local Residual Signed Net (selected nodes) across events: '
+                f'{self.get_avg_abs_raw_local_residual_signed_net_selected_nodes():.4e}'
+            )
 
     def run_test_for_event(self, event_idx: int, validation_stats: ValidationStats):
         validation_stats.start_validate()

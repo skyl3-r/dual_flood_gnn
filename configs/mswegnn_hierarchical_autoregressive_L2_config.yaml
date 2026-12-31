@@ -53,6 +53,7 @@ loss_func_parameters:
   global_mass_loss_scale: 1.0e-5
   global_mass_loss_weight: 1.0
   use_local_mass_loss: false
+  local_mass_loss_weights_per_resolution: [0.0, 0.0, 0.0]
   local_mass_loss_scale: 1.0e-5
   local_mass_loss_weight: 1.0
 

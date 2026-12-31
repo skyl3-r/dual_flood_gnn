@@ -30,12 +30,20 @@ def parse_args() -> Namespace:
 def get_test_dataset_config(base_datset_params: Dict, config: Dict) -> Dict:
     dataset_parameters = config['dataset_parameters']
     test_dataset_parameters = dataset_parameters['testing']
+    loss_func_parameters = config.get('loss_func_parameters', {})
+    if 'coarse_local_mass_loss_weights' in loss_func_parameters:
+        raise ValueError(
+            'coarse_local_mass_loss_weights is no longer supported; use '
+            'local_mass_loss_weights_per_resolution.'
+        )
     test_dataset_config = {
         **base_datset_params,
         'mode': 'test',
         'dataset_summary_file': test_dataset_parameters['dataset_summary_file'],
         'event_stats_file': test_dataset_parameters['event_stats_file'],
         'with_global_mass_loss': True,
+        # Test summaries include raw physical residuals even for a model that
+        # was trained without local physics loss.
         'with_local_mass_loss': True,
     }
     return test_dataset_config

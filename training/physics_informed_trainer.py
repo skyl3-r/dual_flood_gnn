@@ -1,4 +1,5 @@
 import torch
+import math
 from torch_geometric.utils import scatter
 
 from loss import GlobalMassConservationLoss, LocalMassConservationLoss
@@ -17,26 +18,36 @@ class PhysicsInformedTrainer(BaseTrainer):
                  use_local_loss: bool = False,
                  local_mass_loss_scale: float = 1.0,
                  local_mass_loss_weight: float = 1.0,
-                 coarse_local_mass_loss_weights=None,
+                 local_mass_loss_weights_per_resolution=None,
                  *args,
                  **kwargs):
         super().__init__(*args, **kwargs)
         ds: FloodEventDataset = self.dataloader.dataset
-        weights = [] if coarse_local_mass_loss_weights is None else [float(w) for w in coarse_local_mass_loss_weights]
-        if any(w < 0 for w in weights):
-            raise ValueError('coarse_local_mass_loss_weights must be non-negative')
-        self.coarse_local_mass_loss_weights = weights
-        self.use_coarse_local_loss = any(w > 0 for w in weights)
-        if self.use_coarse_local_loss and not getattr(self.model, 'requires_hierarchy', False):
-            raise ValueError('Coarse local mass loss requires a hierarchical model.')
-        if self.use_coarse_local_loss and len(weights) != self.model.num_hierarchy_levels:
+        self.requires_hierarchy = getattr(self.model, 'requires_hierarchy', False)
+        num_hierarchy_levels = self.model.num_hierarchy_levels if self.requires_hierarchy else 0
+        if local_mass_loss_weights_per_resolution is None:
+            weights = [1.0 if use_local_loss else 0.0] + [0.0] * num_hierarchy_levels
+        else:
+            weights = [float(w) for w in local_mass_loss_weights_per_resolution]
+        if any(not math.isfinite(w) or w < 0 for w in weights):
+            raise ValueError('local_mass_loss_weights_per_resolution must be finite and non-negative')
+        expected_weight_count = num_hierarchy_levels + 1
+        if len(weights) != expected_weight_count:
             raise ValueError(
-                'coarse_local_mass_loss_weights must contain one weight per hierarchy level '
-                f'(expected {self.model.num_hierarchy_levels}, got {len(weights)}).'
+                'local_mass_loss_weights_per_resolution must have one entry for the fine graph '
+                'and one per coarse hierarchy level '
+                f'(expected {expected_weight_count}, got {len(weights)}).'
             )
-        # Coarse residual pooling is built from fine residuals, so enabling it
-        # also requires the fine local conservation term and its rainfall data.
-        use_local_loss = use_local_loss or self.use_coarse_local_loss
+        self.local_mass_loss_weights_per_resolution = weights
+        self.use_coarse_local_loss = any(w > 0 for w in weights[1:])
+        if self.use_coarse_local_loss and not self.requires_hierarchy:
+            raise ValueError('Coarse local mass loss requires a hierarchical model.')
+        if use_local_loss and not any(weight > 0 for weight in weights):
+            raise ValueError(
+                'use_local_mass_loss is enabled, but all '
+                'local_mass_loss_weights_per_resolution entries are zero.'
+            )
+        use_local_loss = use_local_loss or any(weight > 0 for weight in weights)
         self.use_physics_loss = use_global_loss or use_local_loss
         self.use_global_loss = use_global_loss
         self.use_local_loss = use_local_loss
@@ -115,47 +126,42 @@ class PhysicsInformedTrainer(BaseTrainer):
                              current_timestep: Optional[int] = None) -> Tensor:
         rainfall = physics_utils.get_rainfall(batch, current_timestep)
         fine_local_loss = self.local_loss_func(pred, prev_node_pred, prev_edge_pred, rainfall, batch)
-        local_physics_loss = fine_local_loss
+        fine_weight = self.local_mass_loss_weights_per_resolution[0]
+        local_physics_loss = fine_weight * fine_local_loss
         self.latest_fine_local_loss = fine_local_loss
         self.latest_coarse_local_loss = local_physics_loss.new_zeros(())
         self.latest_coarse_local_losses = {}
-        coarse_components = {}
+        resolution_components = {0: fine_weight * fine_local_loss}
         if self.use_coarse_local_loss:
             residual = self.local_loss_func.signed_node_residuals(
                 pred, prev_node_pred, prev_edge_pred, rainfall, batch
             )
-            per_level = []
-            for level, configured_weight in enumerate(self.coarse_local_mass_loss_weights):
+            for level in range(len(self.local_mass_loss_weights_per_resolution) - 1):
                 cluster = getattr(batch, f'hierarchy_{level}_cluster').long()
                 parent_count = int(getattr(batch, f'hierarchy_{level}_num_nodes').item())
                 residual = scatter(residual, cluster, dim=0, dim_size=parent_count, reduce='sum')
                 parent_boundary = getattr(batch, f'hierarchy_{level}_parent_boundary_mask', None)
                 if parent_boundary is not None:
                     residual = residual.masked_fill(parent_boundary.bool(), 0.0)
+                raw_level_loss = residual.abs().sum()
+                configured_weight = self.local_mass_loss_weights_per_resolution[level + 1]
+                weighted_level_loss = configured_weight * raw_level_loss
                 if configured_weight > 0:
-                    level_loss = residual.abs().sum()
-                    self.latest_coarse_local_losses[level] = level_loss
-                    per_level.append((level, configured_weight, level_loss))
-            if per_level:
-                weight_sum = sum(weight for _, weight, _ in per_level)
-                self.latest_coarse_local_loss = sum(
-                    (weight / weight_sum) * value for _, weight, value in per_level
-                )
-                for level, weight, value in per_level:
-                    coarse_components[level] = (weight / weight_sum) * value
-                local_physics_loss = local_physics_loss + self.latest_coarse_local_loss
+                    self.latest_coarse_local_losses[level] = raw_level_loss
+                    self.latest_coarse_local_loss = self.latest_coarse_local_loss + weighted_level_loss
+                resolution_components[level + 1] = weighted_level_loss
+            local_physics_loss = local_physics_loss + self.latest_coarse_local_loss
+        for resolution in range(1, len(self.local_mass_loss_weights_per_resolution)):
+            resolution_components.setdefault(resolution, fine_local_loss.new_zeros(()))
         local_physics_loss = self._scale_local_mass_loss(epoch, basis_loss, local_physics_loss)
         # The combined term above is the only value used to update the dynamic
         # scaler. These component values use the resulting scale without
         # updating its history again, and therefore sum to the objective term.
         multiplier = 1.0 if epoch < self.num_epochs_dyn_loss else self.local_mass_loss_weight
         self.latest_scaled_local_loss_components = {
-            'fine': self.local_loss_scaler.scale_loss(fine_local_loss) * multiplier
+            f'resolution_{resolution}': self.local_loss_scaler.scale_loss(value) * multiplier
+            for resolution, value in resolution_components.items()
         }
-        for level, value in coarse_components.items():
-            self.latest_scaled_local_loss_components[f'coarse_level_{level}'] = (
-                self.local_loss_scaler.scale_loss(value) * multiplier
-            )
         return local_physics_loss
 
     def _log_epoch_physics_loss(self, global_mass_epoch_loss: float, local_mass_epoch_loss: float):
@@ -164,8 +170,8 @@ class PhysicsInformedTrainer(BaseTrainer):
             self.training_stats.add_loss_component('global_physics_loss', global_mass_epoch_loss)
 
         if self.use_local_loss:
-            self.training_stats.log(f'\tLocal Physics Loss (combined): {local_mass_epoch_loss:.4e}')
-            self.training_stats.add_loss_component('local_physics_loss', local_mass_epoch_loss)
+            self.training_stats.log(f'\tWeighted Local Physics Loss (total): {local_mass_epoch_loss:.4e}')
+            self.training_stats.add_loss_component('weighted_local_physics_loss_total', local_mass_epoch_loss)
 
 # ========= Methods for scaling losses =========
 

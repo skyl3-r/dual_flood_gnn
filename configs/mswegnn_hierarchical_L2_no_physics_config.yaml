@@ -55,9 +55,8 @@ loss_func_parameters:
   use_local_mass_loss: false
   local_mass_loss_scale: 1.0e-5
   local_mass_loss_weight: 1.0
-  # Per hierarchy transition, in fine-to-coarse order. Zero disables a level;
-  # positive weights are normalized across enabled levels before aggregation.
-  coarse_local_mass_loss_weights: [0.0, 0.0]
+  # Direct weights ordered as fine graph, coarse level 0, coarse level 1; zero disables a term.
+  local_mass_loss_weights_per_resolution: [0.0, 0.0, 0.0]
 
   huber:
     delta: 0.15

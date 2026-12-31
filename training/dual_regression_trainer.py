@@ -30,10 +30,9 @@ class DualRegressionTrainer(NodeRegressionTrainer, EdgeRegressionTrainer):
             running_edge_pred_loss = 0.0
             running_global_mass_loss = 0.0
             running_local_mass_loss = 0.0
-            local_component_names = ['fine'] + [
-                f'coarse_level_{level}'
-                for level, weight in enumerate(self.coarse_local_mass_loss_weights)
-                if weight > 0
+            local_component_names = [
+                f'resolution_{resolution}'
+                for resolution in range(len(self.local_mass_loss_weights_per_resolution))
             ]
             running_local_components = {name: 0.0 for name in local_component_names}
 
@@ -95,13 +94,12 @@ class DualRegressionTrainer(NodeRegressionTrainer, EdgeRegressionTrainer):
                 if self.use_local_loss:
                     for name, total_component in running_local_components.items():
                         mean_component = total_component / len(self.dataloader)
-                        if name == 'fine':
-                            label = 'Fine Local Physics Loss (weighted contribution)'
-                            stats_name = 'local_physics_loss_fine'
+                        resolution = int(name.removeprefix('resolution_'))
+                        if resolution == 0:
+                            label = 'Weighted Local Physics Loss, resolution 0 (fine)'
                         else:
-                            level = int(name.removeprefix('coarse_level_'))
-                            label = f'Coarse Local Physics Loss, level {level} (weighted contribution)'
-                            stats_name = f'local_physics_loss_coarse_level_{level}'
+                            label = f'Weighted Local Physics Loss, resolution {resolution} (coarse level {resolution - 1})'
+                        stats_name = f'weighted_local_physics_loss_resolution_{resolution}'
                         self.training_stats.log(f'\t{label}: {mean_component:.4e}')
                         self.training_stats.add_loss_component(stats_name, mean_component)
 

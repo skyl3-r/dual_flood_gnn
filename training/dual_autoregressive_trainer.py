@@ -51,13 +51,12 @@ class DualAutoregressiveTrainer(NodeAutoregressiveTrainer, EdgeAutoregressiveTra
                 self._log_epoch_physics_loss(global_mass_epoch_loss, local_mass_epoch_loss)
                 if self.use_local_loss:
                     for name, value in local_component_epoch_losses.items():
-                        if name == 'fine':
-                            label = 'Fine Local Physics Loss (weighted contribution)'
-                            stats_name = 'local_physics_loss_fine'
+                        resolution = int(name.removeprefix('resolution_'))
+                        if resolution == 0:
+                            label = 'Weighted Local Physics Loss, resolution 0 (fine)'
                         else:
-                            level = int(name.removeprefix('coarse_level_'))
-                            label = f'Coarse Local Physics Loss, level {level} (weighted contribution)'
-                            stats_name = f'local_physics_loss_coarse_level_{level}'
+                            label = f'Weighted Local Physics Loss, resolution {resolution} (coarse level {resolution - 1})'
+                        stats_name = f'weighted_local_physics_loss_resolution_{resolution}'
                         self.training_stats.log(f'\t{label}: {value:.4e}')
                         self.training_stats.add_loss_component(stats_name, value)
 
@@ -74,6 +73,16 @@ class DualAutoregressiveTrainer(NodeAutoregressiveTrainer, EdgeAutoregressiveTra
             val_node_rmse, val_edge_rmse = self.validate(current_num_timesteps)
             self.training_stats.log(f'\n\tValidation Node RMSE: {val_node_rmse:.4e}')
             self.training_stats.log(f'\tValidation Edge RMSE: {val_edge_rmse:.4e}')
+            if getattr(self, 'latest_val_local_loss_total', None) is not None:
+                self.training_stats.log(
+                    f'\tValidation Weighted Local Physics Loss (total): '
+                    f'{self.latest_val_local_loss_total:.4e}'
+                )
+            for resolution, value in getattr(self, 'latest_val_local_component_losses', {}).items():
+                graph_part = 'fine' if resolution == 0 else f'coarse level {resolution - 1}'
+                self.training_stats.log(
+                    f'\tValidation Weighted Local Physics Loss, resolution {resolution} ({graph_part}): {value:.4e}'
+                )
             self.training_stats.add_val_loss_component('val_node_rmse', val_node_rmse)
             self.training_stats.add_val_loss_component('val_edge_rmse', val_edge_rmse)
 
@@ -106,7 +115,10 @@ class DualAutoregressiveTrainer(NodeAutoregressiveTrainer, EdgeAutoregressiveTra
         running_edge_pred_loss = 0.0
         running_global_mass_loss = 0.0
         running_local_mass_loss = 0.0
-        component_names = ['fine'] + [f'coarse_level_{i}' for i, weight in enumerate(self.coarse_local_mass_loss_weights) if weight > 0]
+        component_names = [
+            f'resolution_{resolution}'
+            for resolution in range(len(self.local_mass_loss_weights_per_resolution))
+        ]
         running_local_components = {name: 0.0 for name in component_names}
 
         for batch in self.dataloader:
@@ -205,6 +217,10 @@ class DualAutoregressiveTrainer(NodeAutoregressiveTrainer, EdgeAutoregressiveTra
         self.model.eval()
 
         event_node_loss_list, event_edge_loss_list, event_global_loss_list, event_local_loss_list = [], [], [], []
+        event_local_component_lists = {
+            resolution: [] for resolution in range(len(self.local_mass_loss_weights_per_resolution))
+            if self.use_local_loss
+        }
         event_node_rmse_list, event_edge_rmse_list = [], []
 
         epoch = self.num_epochs_dyn_loss + 1
@@ -218,6 +234,7 @@ class DualAutoregressiveTrainer(NodeAutoregressiveTrainer, EdgeAutoregressiveTra
                 dataloader = DataLoader(event_dataset, batch_size=1, shuffle=False) # Enforce batch size = 1 for autoregressive testing
 
                 node_loss_list, edge_loss_list, global_loss_list, local_loss_list = [], [], [], []
+                local_component_lists = {resolution: [] for resolution in event_local_component_lists}
                 node_rmse_list, edge_rmse_list = [], []
 
                 first_graph = event_dataset[0]
@@ -287,6 +304,10 @@ class DualAutoregressiveTrainer(NodeAutoregressiveTrainer, EdgeAutoregressiveTra
                         local_mass_loss = self._get_local_mass_loss(epoch, pred, prev_node_pred,
                                                                     prev_edge_pred, None, graph)
                         local_loss_list.append(local_mass_loss)
+                        for resolution in local_component_lists:
+                            component = self.latest_scaled_local_loss_components.get(f'resolution_{resolution}')
+                            if component is not None:
+                                local_component_lists[resolution].append(component)
 
                     sliding_window = torch.concat((sliding_window[:, 1:], pred), dim=1)
                     edge_sliding_window = torch.concat((edge_sliding_window[:, 1:], edge_pred), dim=1)
@@ -324,6 +345,10 @@ class DualAutoregressiveTrainer(NodeAutoregressiveTrainer, EdgeAutoregressiveTra
                     event_global_loss_list.append(torch.stack(global_loss_list).mean())
                 if self.use_local_loss:
                     event_local_loss_list.append(torch.stack(local_loss_list).mean())
+                    for resolution in local_component_lists:
+                        event_local_component_lists[resolution].append(
+                            torch.stack(local_component_lists[resolution]).mean()
+                        )
 
                 event_node_rmse_list.append(torch.stack(node_rmse_list).mean())
                 event_edge_rmse_list.append(torch.stack(edge_rmse_list).mean())
@@ -340,7 +365,18 @@ class DualAutoregressiveTrainer(NodeAutoregressiveTrainer, EdgeAutoregressiveTra
 
         if self.use_local_loss:
             avg_local_loss = torch.stack(event_local_loss_list).mean().item()
-            self.training_stats.add_val_loss_component('val_local_mass_loss', avg_local_loss)
+            self.latest_val_local_loss_total = avg_local_loss
+            self.training_stats.add_val_loss_component('val_weighted_local_physics_loss_total', avg_local_loss)
+            self.latest_val_local_component_losses = {}
+            for resolution, event_values in event_local_component_lists.items():
+                mean_component = torch.stack(event_values).mean().item()
+                self.latest_val_local_component_losses[resolution] = mean_component
+                self.training_stats.add_val_loss_component(
+                    f'val_weighted_local_physics_loss_resolution_{resolution}', mean_component
+                )
+        else:
+            self.latest_val_local_loss_total = None
+            self.latest_val_local_component_losses = {}
 
         node_rmse = torch.stack(event_node_rmse_list).mean().item()
         edge_rmse = torch.stack(event_edge_rmse_list).mean().item()

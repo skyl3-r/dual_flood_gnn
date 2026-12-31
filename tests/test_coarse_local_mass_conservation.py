@@ -38,8 +38,13 @@ def make_trainer(local_loss, weights):
     # dataloader, optimizer, or model.
     trainer = SimpleNamespace(
         local_loss_func=local_loss,
-        use_coarse_local_loss=any(weight > 0 for weight in weights),
-        coarse_local_mass_loss_weights=weights,
+        use_coarse_local_loss=any(weight > 0 for weight in weights[1:]),
+        local_mass_loss_weights_per_resolution=weights,
+        latest_coarse_local_loss=torch.tensor(0.0),
+        latest_coarse_local_losses={},
+        local_loss_scaler=SimpleNamespace(scale_loss=lambda loss: loss),
+        local_mass_loss_weight=1.0,
+        num_epochs_dyn_loss=0,
         _scale_local_mass_loss=lambda epoch, basis, loss: loss,
     )
     return trainer
@@ -81,7 +86,7 @@ class CoarseLocalMassConservationTests(unittest.TestCase):
         torch.testing.assert_close(regional_signed, torch.tensor([1.0, -1.0]))
         self.assertLessEqual(regional_signed.abs().sum().item(), fine_loss.item())
 
-        trainer = make_trainer(self.loss, [1.0])
+        trainer = make_trainer(self.loss, [1.0, 1.0])
         combined_loss = PhysicsInformedTrainer._get_local_mass_loss(
             trainer, 0, predicted_volume, current_volume, face_flow,
             fine_loss, batch,
@@ -117,7 +122,7 @@ class CoarseLocalMassConservationTests(unittest.TestCase):
         face_flow = torch.zeros((2, 1))
         rainfall = batch.local_mass_info["rainfall"]
 
-        trainer = make_trainer(self.loss, [0.0, 1.0])
+        trainer = make_trainer(self.loss, [1.0, 0.0, 1.0])
         combined_loss = PhysicsInformedTrainer._get_local_mass_loss(
             trainer, 0, predicted_volume, current_volume, face_flow,
             torch.tensor(0.0), batch,
@@ -125,6 +130,36 @@ class CoarseLocalMassConservationTests(unittest.TestCase):
         # Fine loss is 5; the enabled second-level regional loss is also 5.
         torch.testing.assert_close(trainer.latest_coarse_local_loss, torch.tensor(5.0))
         torch.testing.assert_close(combined_loss, torch.tensor(10.0))
+
+    def test_equal_direct_weights_apply_to_fine_and_each_coarse_resolution(self):
+        edge_index = torch.tensor([[0, 1], [1, 2]], dtype=torch.long)
+        batch = make_batch(
+            edge_index,
+            3,
+            clusters=[torch.tensor([0, 0, 1]), torch.tensor([0, 0])],
+        )
+        current_volume = torch.zeros((3, 1))
+        predicted_volume = torch.tensor([[5.0], [0.0], [0.0]])
+        face_flow = torch.zeros((2, 1))
+        rainfall = batch.local_mass_info["rainfall"]
+
+        trainer = make_trainer(self.loss, [1.0, 1.0, 1.0])
+        combined_loss = PhysicsInformedTrainer._get_local_mass_loss(
+            trainer, 0, predicted_volume, current_volume, face_flow,
+            torch.tensor(0.0), batch,
+        )
+
+        # Fine, first coarse, and second coarse residual L1 are all 5.
+        torch.testing.assert_close(combined_loss, torch.tensor(15.0))
+        torch.testing.assert_close(
+            trainer.latest_scaled_local_loss_components['resolution_0'], torch.tensor(5.0)
+        )
+        torch.testing.assert_close(
+            trainer.latest_scaled_local_loss_components['resolution_1'], torch.tensor(5.0)
+        )
+        torch.testing.assert_close(
+            trainer.latest_scaled_local_loss_components['resolution_2'], torch.tensor(5.0)
+        )
 
     def test_zero_change_rainfall_and_flow_gives_zero_residual(self):
         edge_index = torch.tensor([[0], [1]], dtype=torch.long)
@@ -158,12 +193,24 @@ class CoarseLocalMassConservationTests(unittest.TestCase):
             "inflow_edges_mask": torch.zeros(2, dtype=torch.bool),
             "outflow_edges_mask": torch.zeros(2, dtype=torch.bool),
         }
-        stats = ValidationStats(normalizer=object(), is_normalized=False, delta_t=1)
+        stats = ValidationStats(
+            normalizer=object(), is_normalized=False, delta_t=1,
+            physics_loss_config={
+                'use_local_mass_loss': True,
+                'local_mass_loss_scale': 1.0,
+                'local_mass_loss_weight': 1.0,
+                'local_mass_loss_weights_per_resolution': [1.0, 1.0],
+            },
+        )
         stats.update_physics_informed_stats_for_timestep(
             torch.zeros((3, 1)), torch.zeros((3, 1)),
             torch.tensor([[2.0], [1.0]]), batch,
         )
-        self.assertEqual(stats.coarse_local_mass_loss_lists[0], [2.0])
+        self.assertEqual(stats.raw_local_residual_l1_by_resolution[0], [4.0])
+        self.assertEqual(stats.raw_local_residual_l1_by_resolution[1], [2.0])
+        self.assertEqual(stats.weighted_local_physics_loss_total_lists, [6.0])
+        self.assertEqual(stats.weighted_local_physics_loss_by_resolution[0], [4.0])
+        self.assertEqual(stats.weighted_local_physics_loss_by_resolution[1], [2.0])
 
     def test_model_forward_time_is_separate_from_full_evaluation_time(self):
         stats = ValidationStats()

@@ -92,9 +92,14 @@ def get_trainer_config(model_name: str, config: dict, logger: Logger = None) -> 
         if use_local_mass_loss:
             log(f'Using local mass conservation loss with scale {local_mass_loss_scale} with importance weight {local_mass_loss_weight}')
 
-        coarse_local_weights = loss_func_parameters.get('coarse_local_mass_loss_weights', [])
-        if any(float(weight) > 0 for weight in coarse_local_weights):
-            log(f'Using coarse regional local mass losses with per-level weights {coarse_local_weights}')
+        if 'coarse_local_mass_loss_weights' in loss_func_parameters:
+            raise ValueError(
+                'coarse_local_mass_loss_weights is no longer supported; use '
+                'local_mass_loss_weights_per_resolution with [fine, coarse level 0, ...] ordering.'
+            )
+        resolution_weights = loss_func_parameters.get('local_mass_loss_weights_per_resolution')
+        if resolution_weights is not None:
+            log(f'Using direct local mass loss weights per resolution: {resolution_weights}')
 
         trainer_params.update({
             'use_global_loss': use_global_mass_loss,
@@ -103,7 +108,7 @@ def get_trainer_config(model_name: str, config: dict, logger: Logger = None) -> 
             'use_local_loss': use_local_mass_loss,
             'local_mass_loss_scale': local_mass_loss_scale,
             'local_mass_loss_weight': local_mass_loss_weight,
-            'coarse_local_mass_loss_weights': coarse_local_weights,
+            'local_mass_loss_weights_per_resolution': resolution_weights,
         })
 
     # Autoregressive training parameters
