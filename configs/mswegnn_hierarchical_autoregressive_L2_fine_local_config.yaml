@@ -54,7 +54,7 @@ loss_func_parameters:
   global_mass_loss_weight: 1.0
   use_local_mass_loss: true
   local_mass_loss_scale: 1.0e-5
-  local_mass_loss_weight: 0.05
+  local_mass_loss_weight: 0.001
   # Direct weights ordered as fine graph, coarse level 0, coarse level 1; zero disables a term.
   local_mass_loss_weights_per_resolution: [1.0, 0.0, 0.0]
 
