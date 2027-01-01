@@ -157,7 +157,12 @@ def main():
         rollout_timesteps = test_config['rollout_timesteps']
         output_dir = test_config['output_dir']
         physics_loss_config = dict(config.get('loss_func_parameters', {}))
-        if physics_loss_config.get('use_local_mass_loss', False):
+        local_weights = physics_loss_config.get('local_mass_loss_weights_per_resolution') or []
+        local_physics_enabled = (
+            bool(physics_loss_config.get('use_local_mass_loss', False))
+            or any(float(weight) > 0 for weight in local_weights)
+        )
+        if local_physics_enabled:
             stats_dir = config.get('training_parameters', {}).get('stats_dir')
             model_stem = os.path.splitext(os.path.basename(args.model_path))[0]
             train_stats_path = (

@@ -212,6 +212,68 @@ class CoarseLocalMassConservationTests(unittest.TestCase):
         self.assertEqual(stats.weighted_local_physics_loss_by_resolution[0], [4.0])
         self.assertEqual(stats.weighted_local_physics_loss_by_resolution[1], [2.0])
 
+    def test_validation_stats_matches_trainer_for_multiple_coarse_levels(self):
+        edge_index = torch.tensor([[0, 1], [1, 2]], dtype=torch.long)
+        batch = make_batch(
+            edge_index, 3,
+            clusters=[torch.tensor([0, 0, 1]), torch.tensor([0, 1])],
+        )
+        batch.global_mass_info = {
+            "total_rainfall": torch.tensor([0.0]),
+            "inflow_edges_mask": torch.zeros(2, dtype=torch.bool),
+            "outflow_edges_mask": torch.zeros(2, dtype=torch.bool),
+        }
+        current_volume = torch.zeros((3, 1))
+        predicted_volume = torch.zeros((3, 1), requires_grad=True)
+        face_flow = torch.tensor([[2.0], [1.0]])
+        weights = [1.0, 1.0, 1.0]
+
+        trainer = make_trainer(self.loss, weights)
+        fine_loss = self.loss(
+            predicted_volume, current_volume, face_flow,
+            batch.local_mass_info["rainfall"], batch,
+        )
+        trainer_total = PhysicsInformedTrainer._get_local_mass_loss(
+            trainer, 0, predicted_volume, current_volume, face_flow,
+            fine_loss, batch,
+        )
+
+        stats = ValidationStats(
+            normalizer=object(), is_normalized=False, delta_t=1,
+            physics_loss_config={
+                'use_local_mass_loss': True,
+                'local_mass_loss_scale': 1.0,
+                'local_mass_loss_weight': 1.0,
+                'local_mass_loss_weights_per_resolution': weights,
+            },
+        )
+        stats.update_physics_informed_stats_for_timestep(
+            predicted_volume.detach(), current_volume, face_flow, batch,
+        )
+
+        self.assertEqual(stats.raw_local_residual_l1_by_resolution[0], [4.0])
+        self.assertEqual(stats.raw_local_residual_l1_by_resolution[1], [2.0])
+        self.assertEqual(stats.raw_local_residual_l1_by_resolution[2], [2.0])
+        self.assertAlmostEqual(trainer_total.item(), 8.0)
+        self.assertEqual(stats.weighted_local_physics_loss_total_lists, [8.0])
+        for resolution, expected in enumerate((4.0, 2.0, 2.0)):
+            self.assertEqual(stats.weighted_local_physics_loss_by_resolution[resolution], [expected])
+
+    def test_recursive_pooling_rejects_wrong_level_mapping_size(self):
+        edge_index = torch.tensor([[0, 1], [1, 2]], dtype=torch.long)
+        batch = make_batch(
+            edge_index, 3,
+            clusters=[torch.tensor([0, 0, 1]), torch.tensor([0, 1])],
+        )
+        batch.hierarchy_1_cluster = torch.tensor([0])
+        residual = torch.tensor([2.0, -1.0, -1.0])
+
+        with self.assertRaisesRegex(
+            ValueError,
+            'hierarchy level 1 cluster has 1 entries, but the current residual has 2 entries',
+        ):
+            self.loss.pool_signed_residuals_by_resolution(residual, batch)
+
     def test_model_forward_time_is_separate_from_full_evaluation_time(self):
         stats = ValidationStats()
         stats.add_model_forward_time(0.002)

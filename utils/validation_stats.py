@@ -6,7 +6,6 @@ import math
 from datetime import datetime
 from numpy import ndarray
 from torch import Tensor
-from torch_geometric.utils import scatter
 from loss import GlobalMassConservationLoss, LocalMassConservationLoss
 from data.dataset_normalizer import DatasetNormalizer
 from typing import Optional, List
@@ -204,22 +203,13 @@ class ValidationStats:
         signed_residual = local_mass_loss_func.signed_node_residuals(
             pred, prev_node_pred, prev_edge_pred, rainfall, databatch
         )
-        per_resolution_raw = {0: signed_residual.abs().sum().cpu().item()}
-        hierarchy_levels = getattr(databatch, 'hierarchy_num_levels', None)
-        if hierarchy_levels is not None:
-            for level in range(int(hierarchy_levels.item())):
-                cluster = getattr(databatch, f'hierarchy_{level}_cluster').long()
-                parent_count = int(getattr(databatch, f'hierarchy_{level}_num_nodes').item())
-                coarse_residual = scatter(
-                    signed_residual, cluster, dim=0,
-                    dim_size=parent_count, reduce='sum'
-                )
-                parent_boundary = getattr(
-                    databatch, f'hierarchy_{level}_parent_boundary_mask', None
-                )
-                if parent_boundary is not None:
-                    coarse_residual = coarse_residual.masked_fill(parent_boundary.bool(), 0.0)
-                per_resolution_raw[level + 1] = coarse_residual.abs().sum().cpu().item()
+        residuals_by_resolution = local_mass_loss_func.pool_signed_residuals_by_resolution(
+            signed_residual, databatch
+        )
+        per_resolution_raw = {
+            resolution: residual.abs().sum().cpu().item()
+            for resolution, residual in enumerate(residuals_by_resolution)
+        }
 
         for resolution, raw_value in per_resolution_raw.items():
             self.raw_local_residual_l1_by_resolution.setdefault(resolution, []).append(raw_value)

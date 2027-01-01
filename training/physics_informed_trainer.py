@@ -1,6 +1,5 @@
 import torch
 import math
-from torch_geometric.utils import scatter
 
 from loss import GlobalMassConservationLoss, LocalMassConservationLoss
 from data import FloodEventDataset
@@ -133,16 +132,21 @@ class PhysicsInformedTrainer(BaseTrainer):
         self.latest_coarse_local_losses = {}
         resolution_components = {0: fine_weight * fine_local_loss}
         if self.use_coarse_local_loss:
-            residual = self.local_loss_func.signed_node_residuals(
+            signed_residual = self.local_loss_func.signed_node_residuals(
                 pred, prev_node_pred, prev_edge_pred, rainfall, batch
             )
+            residuals_by_resolution = self.local_loss_func.pool_signed_residuals_by_resolution(
+                signed_residual, batch
+            )
+            if len(residuals_by_resolution) != len(self.local_mass_loss_weights_per_resolution):
+                raise ValueError(
+                    'Hierarchy residual resolutions do not match '
+                    'local_mass_loss_weights_per_resolution: '
+                    f'expected {len(self.local_mass_loss_weights_per_resolution)}, '
+                    f'got {len(residuals_by_resolution)}.'
+                )
             for level in range(len(self.local_mass_loss_weights_per_resolution) - 1):
-                cluster = getattr(batch, f'hierarchy_{level}_cluster').long()
-                parent_count = int(getattr(batch, f'hierarchy_{level}_num_nodes').item())
-                residual = scatter(residual, cluster, dim=0, dim_size=parent_count, reduce='sum')
-                parent_boundary = getattr(batch, f'hierarchy_{level}_parent_boundary_mask', None)
-                if parent_boundary is not None:
-                    residual = residual.masked_fill(parent_boundary.bool(), 0.0)
+                residual = residuals_by_resolution[level + 1]
                 raw_level_loss = residual.abs().sum()
                 configured_weight = self.local_mass_loss_weights_per_resolution[level + 1]
                 weighted_level_loss = configured_weight * raw_level_loss

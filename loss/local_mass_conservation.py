@@ -106,6 +106,47 @@ class LocalMassConservationLoss(Module):
         residual = (nxt - curr) - inflow * self.delta_t + outflow * self.delta_t - rain
         return residual.masked_fill(databatch.boundary_nodes_mask.bool(), 0.0)
 
+    def pool_signed_residuals_by_resolution(self, signed_residual: Tensor, databatch) -> list[Tensor]:
+        """Return signed residual vectors for the fine graph and each coarse level.
+
+        Each hierarchy transition maps nodes from the immediately finer graph
+        to its parent graph, so pooling must be recursive across transitions.
+        """
+        residuals = [signed_residual.reshape(-1)]
+        hierarchy_levels = getattr(databatch, 'hierarchy_num_levels', None)
+        if hierarchy_levels is None:
+            return residuals
+
+        residual = residuals[0]
+        for level in range(int(hierarchy_levels.item())):
+            cluster = getattr(databatch, f'hierarchy_{level}_cluster').long().reshape(-1)
+            if cluster.numel() != residual.numel():
+                raise ValueError(
+                    f'hierarchy level {level} cluster has {cluster.numel()} entries, '
+                    f'but the current residual has {residual.numel()} entries.'
+                )
+            parent_count = int(getattr(databatch, f'hierarchy_{level}_num_nodes').item())
+            if cluster.numel() and (cluster.min().item() < 0 or cluster.max().item() >= parent_count):
+                raise ValueError(
+                    f'hierarchy level {level} cluster IDs must be in '
+                    f'[0, {parent_count}); got min={cluster.min().item()}, '
+                    f'max={cluster.max().item()}.'
+                )
+
+            residual = scatter(residual, cluster, dim=0, dim_size=parent_count, reduce='sum')
+            parent_boundary = getattr(databatch, f'hierarchy_{level}_parent_boundary_mask', None)
+            if parent_boundary is not None:
+                parent_boundary = parent_boundary.bool().reshape(-1)
+                if parent_boundary.numel() != parent_count:
+                    raise ValueError(
+                        f'hierarchy level {level} parent boundary mask has '
+                        f'{parent_boundary.numel()} entries, expected {parent_count}.'
+                    )
+                residual = residual.masked_fill(parent_boundary, 0.0)
+            residuals.append(residual)
+
+        return residuals
+
     def get_batch_inflow_outflow(self,
                                  edge_index: Tensor,
                                  face_flow: Tensor,
