@@ -111,6 +111,18 @@ def optional_metric_float(data, *keys: str) -> float:
     return np.nan
 
 
+def optional_metric_sum(data, key: str) -> float:
+    """Sum a saved per-step timing array, or return NaN when unavailable."""
+    if key not in data.files:
+        return np.nan
+    values = np.asarray(data[key])
+    if values.size == 0:
+        return np.nan
+    if values.size == 1 and values.item() is None:
+        return np.nan
+    return float(np.asarray(values, dtype=float).sum())
+
+
 def resolve_path(path: Path, project_root: Path) -> Path:
     return path if path.is_absolute() else project_root / path
 
@@ -236,6 +248,12 @@ def calculate_metrics(
                 "evaluation_time_s_per_timestep": optional_metric_float(
                     data, "evaluation_time_per_timestep", "inference_time"
                 ),
+                "model_forward_time_s_per_event": optional_metric_sum(
+                    data, "model_forward_times"
+                ),
+                "evaluation_time_s_per_event": optional_metric_float(
+                    data, "evaluation_time"
+                ),
             })
 
     if not rows:
@@ -277,6 +295,8 @@ def main() -> None:
         "csi_030m",
         "model_forward_time_s_per_timestep",
         "evaluation_time_s_per_timestep",
+        "model_forward_time_s_per_event",
+        "evaluation_time_s_per_event",
     ]
     summary_stats = pd.DataFrame({
         "mean": results[metric_columns].mean(),

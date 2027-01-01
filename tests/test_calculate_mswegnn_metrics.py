@@ -4,7 +4,7 @@ import unittest
 
 import numpy as np
 
-from calculate_mswegnn_metrics import optional_metric_float
+from calculate_mswegnn_metrics import optional_metric_float, optional_metric_sum
 
 
 class FakeNpz:
@@ -31,6 +31,14 @@ class OptionalMetricFloatTests(unittest.TestCase):
     def test_missing_timing_is_nan(self):
         data = FakeNpz()
         self.assertTrue(np.isnan(optional_metric_float(data, "model_forward_time_s_per_timestep")))
+
+    def test_model_forward_time_is_summed_per_event(self):
+        data = FakeNpz(model_forward_times=[0.1, 0.2, 0.3])
+        self.assertAlmostEqual(optional_metric_sum(data, "model_forward_times"), 0.6)
+
+    def test_empty_model_forward_times_are_nan(self):
+        data = FakeNpz(model_forward_times=[])
+        self.assertTrue(np.isnan(optional_metric_sum(data, "model_forward_times")))
 
 
 if __name__ == "__main__":
