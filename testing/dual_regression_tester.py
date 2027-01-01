@@ -1,6 +1,5 @@
 import torch
 import numpy as np
-import time
 
 from constants import TEST_LOCAL_MASS_LOSS_NODES
 from torch_geometric.loader import DataLoader
@@ -90,24 +89,9 @@ class DualRegressionTester(BaseTester):
 
                 x, edge_index, edge_attr = graph.x, graph.edge_index, graph.edge_attr
 
-                def model_forward():
-                    if getattr(self.model, 'requires_hierarchy', False):
-                        return self.model(x, edge_index, edge_attr, hierarchy=graph)
-                    return self.model(x, edge_index, edge_attr)
-
-                # Warm up once per event so lazy CUDA setup and first-call
-                # overhead do not contaminate the reported per-step latency.
-                if not model_warmed_up:
-                    self._synchronize_device()
-                    model_forward()
-                    self._synchronize_device()
-                    model_warmed_up = True
-
-                self._synchronize_device()
-                forward_start = time.perf_counter()
-                pred_diff, edge_pred_diff = model_forward()
-                self._synchronize_device()
-                validation_stats.add_model_forward_time(time.perf_counter() - forward_start)
+                (pred_diff, edge_pred_diff), model_warmed_up = self._forward_model_timed(
+                    x, edge_index, edge_attr, graph, validation_stats, model_warmed_up
+                )
 
                 # Override boundary conditions in predictions
                 pred_diff[graph.boundary_nodes_mask] = graph.y[graph.boundary_nodes_mask]
@@ -150,10 +134,6 @@ class DualRegressionTester(BaseTester):
 
 
         validation_stats.end_validate()
-
-    def _synchronize_device(self):
-        if torch.device(self.device).type == 'cuda':
-            torch.cuda.synchronize(self.device)
 
     def get_avg_edge_rmse(self) -> float:
         edge_rmses = [stat.get_avg_edge_rmse() for stat in self.events_validation_stats]

@@ -96,6 +96,21 @@ def csi(pred_depth: np.ndarray, target_depth: np.ndarray, threshold: float) -> f
     return float(true_positive / denominator) if denominator else np.nan
 
 
+def optional_metric_float(data, *keys: str) -> float:
+    """Read the first present, non-None scalar metric; missing values become NaN."""
+    for key in keys:
+        if key not in data.files:
+            continue
+        value = np.asarray(data[key])
+        if value.size != 1:
+            raise ValueError(f"Metric {key!r} must be a scalar; got shape {value.shape}.")
+        scalar = value.item()
+        if scalar is None:
+            continue
+        return float(scalar)
+    return np.nan
+
+
 def resolve_path(path: Path, project_root: Path) -> Path:
     return path if path.is_absolute() else project_root / path
 
@@ -213,18 +228,13 @@ def calculate_metrics(
                 ),
                 "csi_005m": csi(pred_depth, target_depth, 0.05),
                 "csi_030m": csi(pred_depth, target_depth, 0.30),
-                # New files carry a model-only, synchronized forward time.
-                # Older files only have inference_time, which was full event
-                # evaluation time divided by timestep count.
-                "model_forward_time_s_per_timestep": (
-                    float(data["model_forward_time_s_per_timestep"])
-                    if "model_forward_time_s_per_timestep" in data.files
-                    else np.nan
+                # Older files or testers may save None when forward timing was
+                # not collected. Keep model latency distinct from full evaluation.
+                "model_forward_time_s_per_timestep": optional_metric_float(
+                    data, "model_forward_time_s_per_timestep"
                 ),
-                "evaluation_time_s_per_timestep": (
-                    float(data["evaluation_time_per_timestep"])
-                    if "evaluation_time_per_timestep" in data.files
-                    else float(data["inference_time"])
+                "evaluation_time_s_per_timestep": optional_metric_float(
+                    data, "evaluation_time_per_timestep", "inference_time"
                 ),
             })
 

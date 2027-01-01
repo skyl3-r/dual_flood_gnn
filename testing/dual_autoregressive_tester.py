@@ -84,6 +84,7 @@ class DualAutoregressiveTester(BaseTester):
             sliding_window = self.dataset[event_start_idx].x[:, self.start_node_target_idx:self.end_node_target_idx].clone()
             edge_sliding_window = self.dataset[event_start_idx].edge_attr[:, self.start_edge_target_idx:self.end_edge_target_idx].clone()
             sliding_window, edge_sliding_window = sliding_window.to(self.device), edge_sliding_window.to(self.device)
+            model_warmed_up = False
             for graph in dataloader:
                 graph = graph.to(self.device)
 
@@ -91,10 +92,9 @@ class DualAutoregressiveTester(BaseTester):
                 edge_attr = torch.concat([graph.edge_attr[:, :self.start_edge_target_idx], edge_sliding_window, graph.edge_attr[:, self.end_edge_target_idx:]], dim=1)
                 edge_index = graph.edge_index
 
-                if getattr(self.model, 'requires_hierarchy', False):
-                    pred_diff, edge_pred_diff = self.model(x, edge_index, edge_attr, hierarchy=graph)
-                else:
-                    pred_diff, edge_pred_diff = self.model(x, edge_index, edge_attr)
+                (pred_diff, edge_pred_diff), model_warmed_up = self._forward_model_timed(
+                    x, edge_index, edge_attr, graph, validation_stats, model_warmed_up
+                )
 
                 # Override boundary conditions in predictions
                 pred_diff[graph.boundary_nodes_mask] = graph.y[graph.boundary_nodes_mask]

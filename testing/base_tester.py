@@ -1,5 +1,7 @@
 import os
+import time
 import numpy as np
+import torch
 
 from torch.nn import Module
 from data import FloodEventDataset
@@ -45,6 +47,38 @@ class BaseTester:
 
     def test(self):
         raise NotImplementedError("Subclasses should implement this method.")
+
+    def _forward_model_timed(
+        self,
+        x,
+        edge_index,
+        edge_attr,
+        hierarchy,
+        validation_stats: ValidationStats,
+        model_warmed_up: bool,
+    ):
+        """Run one timed forward, warming the model once per event first."""
+        def model_forward():
+            if getattr(self.model, 'requires_hierarchy', False):
+                return self.model(x, edge_index, edge_attr, hierarchy=hierarchy)
+            return self.model(x, edge_index, edge_attr)
+
+        if not model_warmed_up:
+            self._synchronize_device()
+            model_forward()
+            self._synchronize_device()
+            model_warmed_up = True
+
+        self._synchronize_device()
+        forward_start = time.perf_counter()
+        predictions = model_forward()
+        self._synchronize_device()
+        validation_stats.add_model_forward_time(time.perf_counter() - forward_start)
+        return predictions, model_warmed_up
+
+    def _synchronize_device(self):
+        if torch.device(self.device).type == 'cuda':
+            torch.cuda.synchronize(self.device)
 
     def _get_cell_thresholds(self, graph) -> np.ndarray:
         area_nodes_idx = self.dataset.STATIC_NODE_FEATURES.index('area')
